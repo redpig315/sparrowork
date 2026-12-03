@@ -1,0 +1,130 @@
+# SparrowWork — 本地小模型 Code Agent
+
+<p align="center">
+  <img src="docs/ui-preview.png" alt="SparrowWork 界面预览" width="780" />
+</p>
+
+**SparrowWork** 是一个面向本地 GGUF 小模型（llama.cpp / llama-server）的桌面 Code Agent，同时支持接入云端大模型补充。Tauri 2 + React 前端壳，Python FastAPI 引擎，SQLite 会话存储——专为**内网离线 / 本地优先**场景设计。
+
+核心思路：小模型负责日常对话与代码任务（本地推理，数据不出网），需要更强能力时可一键切换云端模型；所有工具执行都有权限沙箱与命令确认机制。
+
+## 功能特性
+
+### Agent 核心
+- **真流式输出**：SSE 逐 token 推送，含思维链（reasoning）、工具调用、执行轨迹全程可视化
+- **多步工具调用**：read / write / edit / list / grep / glob / run_command / 原生文件操作等，步数不设上限
+- **权限三预设**：只读 / 工作区可写 / 完全访问，另有 per-tool 权限矩阵 + 危险命令弹窗确认（支持"始终允许同类"）
+- **PowerShell 命令翻译**：小模型输出的 Unix 命令自动翻译为 Windows PowerShell 等价命令（sed 正则、&& 链等），原生 rm/cp/mv 走 shutil 通道绕过 shell 差异
+- **上下文精算**：上下文预算自动拆解（模型画像 + 校准器），自动压缩历史（/compact），LLM 复核任务完成度并给出差距报告
+
+### 知识与扩展
+- **任务文档库**：文档按任务维度上传管理（PDF/Word/PPT/Excel），大纲索引 + 关键词检索工具
+- **技能系统（SKILL.md）**：渐进加载（平时只注入简介，命中才注入全文）；支持 **ZIP / 文件夹导入**，技能可携带脚本，注入时自动列出可执行脚本清单；对话输入框支持 `/技能名` 或 `@技能` 唤醒
+- **专家系统**：角色提示词 + 关联技能包，激活后接管对话，支持关键词唤醒
+- **MCP 接入**：本地 stdio 进程与远程 HTTP（Streamable HTTP / SSE），工具自动并入 Agent 工具列表，支持"唤醒模式"自动连接
+- **pip 工具**：执行任务缺 Python 模块时先检查再自动安装
+- **模型灵活接入**：llama.cpp / Ollama / OpenAI 兼容端点 / OpenCode Zen，多 Profile 热切换，429 自动退避重试
+
+### 桌面体验
+- Tauri 2 独立打包（PyInstaller onedir 引擎 + WebView 前端），无 CMD 弹窗（CREATE_NO_WINDOW）
+- 右侧可拖拽面板：文件 / 预览 / 改动 diff / 终端四标签
+- 斜杠命令面板、@ 上下文引用、任务规划进度联动、遥测条（轮次 / 上下文占用）
+- 执行轨迹三层展开 + call_id 反查定位
+
+## 架构
+
+```
+┌─────────────────────────────┐
+│  Tauri 2 桌面壳 (Rust)       │  src-tauri/
+│    └─ WebView: React UI      │  ui/
+├─────────────────────────────┤
+│  FastAPI 引擎 (Python)       │  engine/
+│    ├─ agent/  工具循环        │
+│    ├─ context/ 上下文精算     │
+│    ├─ docs/  文档解析检索     │
+│    ├─ models/ 模型适配器      │
+│    ├─ skills.py / experts.py │
+│    └─ mcp.py  MCP 客户端     │
+├─────────────────────────────┤
+│  SQLite (WAL) 会话/任务存储   │
+│  llama.cpp server / 云端 API │
+└─────────────────────────────┘
+```
+
+## 快速开始
+
+### 环境要求
+- Python 3.11+（引擎）
+- Node.js 18+（前端构建）
+- Rust + Tauri 2 CLI（仅桌面打包需要）
+
+### 1. 开发模式跑通（无需任何模型）
+
+```bash
+# 引擎（Mock 模型，全链路可跑通）
+pip install -r engine/requirements.txt
+python -m engine.main --mock --port 8765
+
+# 前端
+cd ui
+npm install
+npm run dev
+```
+
+浏览器访问 `http://127.0.0.1:5173`。
+
+### 2. 连接真实本地模型（llama.cpp）
+
+```bash
+llama-server -m qwen3.5-4b-Q4_K_M.gguf -c 32768 \
+  --jinja --chat-template-kwargs '{"enable_thinking": false}' \
+  --reasoning-budget 0 --host 127.0.0.1 --port 8080
+```
+
+然后不带 `--mock` 启动引擎，或在应用「Agent 设置 → 模型」里配置端点：
+`http://127.0.0.1:8080/v1`。也支持 Ollama、任意 OpenAI 兼容端点与云端模型，多 Profile 热切换。
+
+### 3. 桌面打包（Windows）
+
+```powershell
+scripts/build_desktop_gnu.ps1
+```
+
+产物输出到 `dist/`：NSIS 安装包 + MSI。脚本自动完成 PyInstaller 打包、Cargo 版本同步与校验。
+
+## 项目结构
+
+```
+├── engine/               # Python 引擎（FastAPI + Agent 工具循环）
+│   ├── agent/            #   工具循环 loop.py、工具集 tools.py
+│   ├── context/          #   上下文预算精算与历史压缩
+│   ├── docs/             #   文档解析（PDF/Word/PPT/Excel）与检索
+│   ├── models/           #   模型适配器（llamacpp/ollama/openai_compatible/opencode）
+│   ├── main.py           #   API 入口（SSE 流式 / 会话 / 技能 / 专家 / MCP）
+│   ├── skills.py         #   技能发现/CRUD/导入(zip/文件夹)/渐进加载
+│   ├── experts.py        #   专家角色系统
+│   ├── permission.py     #   权限沙箱与命令确认
+│   └── mcp.py            #   MCP stdio/HTTP 客户端
+├── ui/                   # React + Vite 前端
+├── src-tauri/            # Tauri 2 桌面壳（Rust）
+├── scripts/              # 构建/校验/启动脚本
+├── skills/               # 内置示例技能（SKILL.md 格式）
+├── docs/                 # 设计文档与需求规划
+└── engine_entry.py       # PyInstaller 入口
+```
+
+## 文档
+
+- [桌面化说明](docs/桌面化说明.md) — Tauri 桌面壳架构与打包细节
+- [需求规划](docs/需求规划.md) — 版本演进路线（P0–P3 / A–B 档）
+- [Agent 可执行的命令](docs/agent可以执行的命令.md) — 工具命令参考
+
+## 安全说明
+
+- 所有模型请求与工具执行默认限定在工作区内，越界操作需显式开启「完全访问」
+- 危险命令（删除 / 格式化 / 注册表等）默认弹窗确认，可按类放行
+- 本地模型模式下数据不出网；接入云端模型时请自行评估合规要求
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

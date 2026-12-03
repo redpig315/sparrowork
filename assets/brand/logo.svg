@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="SmallModel Agent 飞行麻雀 Logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f6fd0"/>
+      <stop offset="1" stop-color="#6d4de0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+
+  <!-- 尾羽（身体后） -->
+  <polygon points="76,158 34,166 66,176 32,190 84,186" fill="#ffffff"/>
+  <!-- 身体（倾斜向上飞） -->
+  <ellipse cx="128" cy="152" rx="56" ry="38" transform="rotate(-16 128 152)" fill="#ffffff"/>
+  <!-- 上扬主翅（淡紫，大幅展开超出身体） -->
+  <path d="M108 142 Q84 66 116 40 Q150 68 160 128 Z" fill="#c9b6f0"/>
+  <path d="M116 130 Q102 78 118 56 Q138 82 146 124 Z" fill="#e8dfff"/>
+  <!-- 下方副翅 -->
+  <path d="M112 166 Q82 202 52 210 Q84 176 96 150 Z" fill="#eef2fc"/>
+  <!-- 头 -->
+  <circle cx="180" cy="116" r="30" fill="#ffffff"/>
+  <!-- 尖嘴 -->
+  <polygon points="204,112 234,120 204,128" fill="#f2a33c"/>
+  <!-- 眼睛 -->
+  <circle cx="186" cy="110" r="6" fill="#3d4a80"/>
+  <!-- 腮红 -->
+  <circle cx="172" cy="128" r="7" fill="#f7c6d4" opacity="0.8"/>
+  <!-- 收起的爪 -->
+  <path d="M118 182 Q112 196 104 200 M134 184 Q132 198 126 204" fill="none" stroke="#f2a33c" stroke-width="5" stroke-linecap="round"/>
+</svg>

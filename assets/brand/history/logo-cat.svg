@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="SmallModel Agent Logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f6fd0"/>
+      <stop offset="1" stop-color="#6d4de0"/>
+    </linearGradient>
+  </defs>
+  <!-- 圆角方块底 -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+
+  <!-- 耳朵（白色，先画，脸覆盖其底部） -->
+  <polygon points="56,102 64,38 112,70" fill="#ffffff"/>
+  <polygon points="200,102 192,38 144,70" fill="#ffffff"/>
+  <!-- 耳朵内侧 -->
+  <polygon points="68,86 72,54 100,72" fill="#d8c9f5"/>
+  <polygon points="188,86 184,54 156,72" fill="#d8c9f5"/>
+
+  <!-- 脸 -->
+  <circle cx="128" cy="142" r="70" fill="#ffffff"/>
+
+  <!-- 眼睛（笑眼） -->
+  <path d="M90 134 Q100 122 110 134" fill="none" stroke="#3d4a80" stroke-width="8" stroke-linecap="round"/>
+  <path d="M146 134 Q156 122 166 134" fill="none" stroke="#3d4a80" stroke-width="8" stroke-linecap="round"/>
+
+  <!-- 鼻子 -->
+  <polygon points="120,152 136,152 128,161" fill="#ef8ba0"/>
+  <!-- 嘴 -->
+  <path d="M128 161 Q120 172 112 164 M128 161 Q136 172 144 164" fill="none" stroke="#3d4a80" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- 胡须 -->
+  <g stroke="#b9c4e0" stroke-width="3" stroke-linecap="round">
+    <path d="M56 150 L30 144 M56 160 L28 164"/>
+    <path d="M200 150 L226 144 M200 160 L228 164"/>
+  </g>
+</svg>

@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+*.egg
+
+# Node / 前端
+node_modules/
+ui/dist/
+*.tsbuildinfo
+
+# Tauri / Rust 构建
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/resources/
+
+# PyInstaller 产物
+dist/
+build/
+engine_old_tmp*/
+*.spec.bak
+
+# 运行时用户数据（会话 / 配置 / 日志 / 文档库）
+data/
+
+# 日志与临时文件
+*.log
+logs/
+*.tmp
+.DS_Store
+Thumbs.db
+
+# 编辑器
+.idea/
+.vscode/

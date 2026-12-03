@@ -1,0 +1,22 @@
+﻿# SparrowWork —— Tauri 2 桌面壳
+# 说明：已用 GNU host 工具链 + winlibs MinGW-w64 完成 tauri build，产出 NSIS 安装包。
+#       构建命令见 scripts/build_desktop_gnu.ps1（免管理员，不依赖 VS Build Tools）。
+[package]
+name = "sparrowwork"
+version = "0.9.1"
+description = "SparrowWork 桌面壳"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# tray-icon：系统托盘（打开主窗口 / 重启引擎 / 退出）
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-shell = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 提示：tauri-plugin-shell 2.x 较新版本要求 Rust >= 1.90，
+# 建议通过 rustup 安装最新 stable 工具链后再构建。
