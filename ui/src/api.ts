@@ -116,6 +116,12 @@ export async function chooseFolder(initial = ''): Promise<string | null> {
   return typeof selected === 'string' ? selected : null
 }
 
+/** 打开系统文件选择器（单选）；浏览器开发环境返回 null。 */
+export async function chooseFile(filters?: { name: string; extensions: string[] }[]): Promise<string | null> {
+  const selected = await open({ directory: false, multiple: false, filters })
+  return typeof selected === 'string' ? selected : null
+}
+
 export const api = {
   /* ---- Plan 模式 ---- */
   createPlan: (goal: string, sessionId: string, taskId: string) =>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, chooseFolder } from './api'
+import { api, chooseFile, chooseFolder } from './api'
 import type { EnvironmentInfo, ExpertInfo, MCPServerInfo, MCPView, SkillInfo } from './types'
 
 interface Props {
@@ -141,16 +141,40 @@ export default function ExtensionSettings({ onSaved, onInvokeSession, taskId }: 
     finally { setBusy(false) }
   }
 
-  const importFolder = async () => {
+  const importFolder = async (closeForm = false) => {
     try {
       const path = await chooseFolder('')
       if (!path) return
       setBusy(true)
+      if (closeForm) setShowSkillForm(false)
       const r = await api.importSkillFolder(path)
       setSkills(await api.skills())
       onSaved(`已从文件夹导入 ${r.count} 个技能（含脚本等全部文件）`)
     } catch (err) { setError(`导入失败：${(err as Error).message}`) }
     finally { setBusy(false) }
+  }
+
+  // 从本地 Markdown/SKILL.md 文件读取内容填充新建表单（支持 frontmatter 的 name/description）
+  const fillFromMdFile = async () => {
+    try {
+      const path = await chooseFile([{ name: 'Markdown', extensions: ['md', 'markdown', 'txt'] }])
+      if (!path) return
+      const r = await api.fsRead(path, 200000)
+      if (r.kind !== 'text' || !r.content) throw new Error('文件不是文本或读取失败')
+      const content = r.content
+      let name = ''; let description = ''; let body = content
+      const fm = content.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n?/)
+      if (fm) {
+        for (const line of fm[1].split(/\r?\n/)) {
+          const kv = line.match(/^(name|description)\s*:\s*(.+)$/)
+          if (kv) { if (kv[1] === 'name') name = kv[2].trim().replace(/^["']|["']$/g, ''); else description = kv[2].trim().replace(/^["']|["']$/g, '') }
+        }
+        body = content.slice(fm[0].length)
+      }
+      if (!name) name = (path.split(/[\\/]/).pop() || '新技能').replace(/\.(md|markdown|txt)$/i, '')
+      setSkillForm((f) => ({ ...f, name: f.name || name, description: f.description || description, body }))
+      onSaved('已读取文件内容填充表单，可继续编辑后保存')
+    } catch (err) { setError(`读取文件失败：${(err as Error).message}`) }
   }
 
   // ---------- 专家 ----------
@@ -453,6 +477,15 @@ export default function ExtensionSettings({ onSaved, onInvokeSession, taskId }: 
               <button className="icon-btn" onClick={() => setShowSkillForm(false)}>✕</button>
             </div>
             <div className="modal-body">
+              <div className="field">
+                <label>从现有内容快速填充（推荐：可携带脚本）</label>
+                <div className="chip-row">
+                  <button type="button" className="chip-btn" disabled={busy} onClick={() => void importFolder(true)}>📁 导入文件夹</button>
+                  <button type="button" className="chip-btn" disabled={busy} onClick={() => { setShowSkillForm(false); zipInputRef.current?.click() }}>🗜 导入 ZIP</button>
+                  <button type="button" className="chip-btn" disabled={busy} onClick={() => void fillFromMdFile()}>📄 读取 Markdown 文件</button>
+                </div>
+                <small>导入文件夹/ZIP 会整体复制到技能目录（脚本可被 agent 执行）；读取 Markdown 会把内容填进下方表单，可继续编辑。</small>
+              </div>
               <div className="field"><label>名称 *</label>
                 <input value={skillForm.name} onChange={(e) => setSkillForm({ ...skillForm, name: e.target.value })} placeholder="如：SQL 优化检查" /></div>
               <div className="field"><label>描述（命中关键词的依据）</label>
