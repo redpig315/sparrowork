@@ -3,7 +3,7 @@
 每个子代理限定角色提示与工具集建议，通过 asyncio.gather 并发调用同一个模型端点，
 再由一次汇总调用合并结论。用小信号标（Semaphore）限制并发，避免打爆本地 llama.cpp。
 
-@author xiuca
+@author SparrowWork Contributors
 """
 from __future__ import annotations
 

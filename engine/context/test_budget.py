@@ -2,7 +2,7 @@
 
 覆盖：消息级计数 / 预算反推 / 分项计量 / 校准收敛 / 裁剪决策 / 大模型直通。
 
-@author xiuca
+@author SparrowWork Contributors
 """
 from __future__ import annotations
 

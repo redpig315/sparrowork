@@ -9,7 +9,7 @@
 - 不暴露工具，避免小模型在分步阶段被 glob/bash 带偏。
 - 产出与 AgentEvent.to_sse() 同结构的 dict 事件，chat 接口可直接 pack。
 
-@author xiuca
+@author SparrowWork Contributors
 """
 from __future__ import annotations
 

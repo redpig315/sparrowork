@@ -57,7 +57,7 @@ REQUIRED_FILES = [
     "scripts/build_desktop.ps1",
     "scripts/README.md",
     "scripts/validate_desktop.py",
-    "桌面化说明.md",
+    "桌面化说明.md" if (ROOT / "桌面化说明.md").is_file() else "docs/桌面化说明.md",
     "ui/package.json",
 ]
 for rel in REQUIRED_FILES:
@@ -116,11 +116,19 @@ try:
     def cwd_of(value) -> str:
         return value.get("cwd", "") if isinstance(value, dict) else ""
 
+    engine_version = ""
+    try:
+        m = re.search(r'ENGINE_VERSION\s*=\s*"([^"]+)"', read_text("engine/_version.py"))
+        if m:
+            engine_version = m.group(1)
+    except Exception:
+        pass
+
     cases = [
         ("$schema 指向 v2", conf.get("$schema", "").startswith("https://schema.tauri.app/config/2")),
-        ("identifier", conf.get("identifier") == "cn.xiuca.sparrowwork"),
+        ("identifier", conf.get("identifier") == "com.sparrowwork.app"),
         ("productName", conf.get("productName") == "SparrowWork"),
-        ("version 0.6.5", conf.get("version") == "0.6.5"),
+        ("version 与引擎一致", conf.get("version") == engine_version),
         ("frontendDist = ../ui/dist", build.get("frontendDist") == "../ui/dist"),
         ("devUrl", build.get("devUrl") == "http://127.0.0.1:5173"),
         ("beforeDevCommand = npm run dev", script_of(build.get("beforeDevCommand")) == "npm run dev"),

@@ -3,7 +3,7 @@
 优先级：Tesseract 二进制 → pytesseract 包 → PaddleOCR 包；都不可用时不猜测、
 不假装成功，返回中文原因供上层在上传响应里提示用户。
 
-@author xiuca
+@author SparrowWork Contributors
 """
 from __future__ import annotations
 

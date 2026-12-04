@@ -4,7 +4,7 @@
 completion_tokens 与是否返回 reasoning 字段。小模型若 off 仍吐 trace，
 completion_tokens 会显著高于 on 或返回 reasoning_content，据此判为未生效。
 
-@author xiuca
+@author SparrowWork Contributors
 """
 from __future__ import annotations
 

@@ -6,7 +6,7 @@ llama.cpp 推理控制要点（已调研 2026-10 版本）：
 - reasoning_effort: none（请求体级）
 - 响应中 reasoning_content 与 content 分离
 
-@author xiuca
+@author SparrowWork Contributors
 """
 from __future__ import annotations
 

@@ -5,7 +5,7 @@
 - 大模型模式：原生全量上下文，不做任何裁剪/压缩
 - tiktoken 可选，失败时启发式估算（中文≈1.5token/字，英文≈0.25token/字符）
 
-@author xiuca
+@author SparrowWork Contributors
 """
 from __future__ import annotations
 

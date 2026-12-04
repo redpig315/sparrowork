@@ -8,7 +8,7 @@
   approved → building → done / failed。
 - 探索阶段只用只读工具（system_info / list_dir），不产生任何写操作。
 
-@author xiuca
+@author SparrowWork Contributors
 """
 from __future__ import annotations
 
