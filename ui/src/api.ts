@@ -2,7 +2,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import type {
   ActivateProfileResponse, AgentRunResult, Attachment, AvailableModelsResponse, BudgetResponse, ChatMsg,
   ConfigResponse, ConnectionStatus, DocInfo, EnvironmentInfo, FsEntry, LedgerSummary, MCPView, ModelConfig, ModelProfile,
-  OcrStatus, OpenCodeFreeModelsResponse, PermissionRule, PersonaInfo, PlanView, PreferencesResponse, ProfilesResponse, SandboxStatus,
+  OcrStatus, PermissionRule, PersonaInfo, PlanView, PreferencesResponse, ProfilesResponse, SandboxStatus,
   SelfCheckResult, Session, SetConfigResponse, SkillInfo, Task, TaskMemory, UIPreferences, UsageInfo,
   ExpertInfo,
   RunEventRow, RunSummary,
@@ -358,9 +358,6 @@ export const api = {
     j<PreferencesResponse>('/api/preferences', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
     }),
-  opencodeFreeModels: () => j<OpenCodeFreeModelsResponse>('/api/models/opencode/free'),
-  activateOpencodeFreeModel: (modelId: string) =>
-    j<ActivateProfileResponse>(`/api/models/opencode/free/${encodeURIComponent(modelId)}/activate`, { method: 'POST' }),
   availableModels: (baseUrl?: string, apiKey?: string) => {
     const q = new URLSearchParams()
     if (baseUrl) q.set('base_url', baseUrl)
@@ -413,10 +410,14 @@ export const api = {
         if (!p.startsWith('data: ')) continue
         const raw = p.slice(6).trim()
         if (raw === '[DONE]') continue
+        let obj: Record<string, unknown>
         try {
-          const obj = JSON.parse(raw)
-          onEvent(obj.event || 'message', obj)
-        } catch { /* ignore */ }
+          obj = JSON.parse(raw)
+        } catch { continue }
+        // 逐事件隔离：单个事件处理异常不影响后续流式接收与界面渲染
+        try {
+          onEvent(String(obj.event || 'message'), obj)
+        } catch (err) { console.error('[chat event]', obj.event, err) }
       }
     }
   },

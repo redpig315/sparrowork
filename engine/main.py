@@ -39,7 +39,6 @@ from .context.manager import (
 from .docs.ir import DocumentIR, OutlineNode
 from .docs.parser import parse_document
 from .models.adapter import ModelAdapter
-from .models import opencode as opencode_mod
 from .runtime import RunContext
 from .runlog import read_spill, spill_tool_output
 from .store import db
@@ -1163,79 +1162,6 @@ async def api_available_models(base_url: str | None = None, api_key: str | None 
     except Exception as e:
         result["error"] = f"{type(e).__name__}: {e}"
     return result
-
-
-@app.get("/api/models/opencode/free")
-async def api_opencode_free_models():
-    """实时获取 OpenCode Zen 输入和输出均零价的匿名模型目录。"""
-    cfg = config.load_config()
-    result: dict[str, Any] = {
-        "base_url": opencode_mod.BASE_URL,
-        "anonymous": True,
-        "current_model": cfg["model"]["model_id"],
-        "models": [],
-        "reachable": False,
-        "error": None,
-        "notice": "目录中的零价格模型可能限时开放，并受匿名额度、地区和数据政策限制。",
-    }
-    try:
-        result["models"] = await opencode_mod.fetch_free_models()
-        result["reachable"] = True
-    except opencode_mod.OpenCodeCatalogError as exc:
-        result["error"] = str(exc)
-    return result
-
-
-@app.post("/api/models/opencode/free/{model_id:path}/activate")
-async def api_activate_opencode_free_model(model_id: str):
-    """校验实时零价格目录后，保存匿名模型档案并立即切换。"""
-    try:
-        models = await opencode_mod.fetch_free_models()
-    except opencode_mod.OpenCodeCatalogError as exc:
-        raise HTTPException(503, str(exc))
-    selected = next((item for item in models if item["id"] == model_id), None)
-    if not selected:
-        raise HTTPException(404, "该模型不在当前 OpenCode 零价格目录中，可能已下架或转为付费")
-
-    cfg = config.load_config()
-    current = cfg["model"]
-    safe_id = "".join(c if c.isalnum() or c in "._-" else "_" for c in model_id)
-    profile_id = f"opencode_{safe_id}"
-    target = {
-        "base_url": opencode_mod.BASE_URL,
-        "api_key": opencode_mod.api_key(),
-        "model_id": model_id,
-        "context_window": selected["context_window"] or int(current.get("context_window") or 32768),
-        "provider": "opencode",
-        "request_timeout": int(current.get("request_timeout") or 600),
-        "reasoning": current.get("reasoning") if current.get("reasoning") in ("auto", "off", "on") else "off",
-        "context_mode": current.get("context_mode") if current.get("context_mode") in ("auto", "small", "large") else "auto",
-        "small_model_budget": int(current.get("small_model_budget") or 16000),
-        "large_model_threshold": int(current.get("large_model_threshold") or 65536),
-    }
-    profiles = dict(cfg.get("model_profiles") or {})
-    if not profiles:
-        profiles["local"] = {"name": "本地模型", "model": dict(current)}
-    profiles[profile_id] = {"name": f"OpenCode · {selected['name']}", "model": target}
-    config.save_config(
-        {"model": target, "model_profiles": profiles, "active_profile": profile_id},
-        replace={"model", "model_profiles"},
-    )
-    await _reconnect()
-    conn = _connection_view()
-    note = (
-        f"已切换到 OpenCode 免费模型「{selected['name']}」"
-        if conn["ok"]
-        else f"已保存并切换「{selected['name']}」，但目录连接失败：{conn['error']}"
-    )
-    return {
-        "ok": conn["ok"],
-        "active": profile_id,
-        "connection": conn,
-        "config": {k: v for k, v in _public_config(config.load_config()).items() if k != "model_profiles"},
-        "profile": _profile.to_dict(_adapter.mode) if _profile and _adapter else None,
-        "note": note + "；匿名额度是否可用以实际对话结果为准。",
-    }
 
 
 @app.get("/api/model/profile")

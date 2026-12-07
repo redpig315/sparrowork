@@ -34,7 +34,7 @@ DEFAULTS: dict[str, Any] = {
         "api_key": "local",
         "model_id": "qwen3.5-4b-Q4_K_M",
         "context_window": 32768,
-        "provider": "llamacpp",  # llamacpp | ollama | openai_compatible | opencode
+        "provider": "llamacpp",  # llamacpp | ollama | openai_compatible
         "request_timeout": 600,
         # 推理模式：auto | off | on
         "reasoning": "off",

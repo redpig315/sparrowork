@@ -575,7 +575,6 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .model-option:hover { background: var(--primary-soft); }
 .model-option.selected { background: var(--primary-soft); }
 .model-option:disabled { cursor: wait; opacity: .65; }
-.opencode-model-list { max-height: 250px; }
 .free-badge {
   display: inline-block; margin-left: 5px; padding: 1px 5px; border-radius: 4px;
   background: var(--primary-soft); color: var(--primary); font-size: 9px; font-weight: 600;

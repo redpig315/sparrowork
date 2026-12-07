@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from './api'
 import type {
-  AvailableModelsResponse, ConfigResponse, ModelConfig, OpenCodeFreeModelsResponse, ProfilesResponse,
+  AvailableModelsResponse, ConfigResponse, ModelConfig, ProfilesResponse,
 } from './types'
 
 interface Props {
@@ -53,9 +53,6 @@ export default function ModelSettings({ config, onSaved }: Props) {
   const [profiles, setProfiles] = useState<ProfilesResponse | null>(null)
   const [activeId, setActiveId] = useState(config.active_profile || 'local')
   const [switching, setSwitching] = useState('')
-  const [opencode, setOpencode] = useState<OpenCodeFreeModelsResponse | null>(null)
-  const [opencodeLoading, setOpencodeLoading] = useState(false)
-  const [opencodeSwitching, setOpencodeSwitching] = useState('')
 
   const set = <K extends keyof ModelConfig>(k: K, v: ModelConfig[K]) =>
     setForm((f) => ({ ...f, [k]: v }))
@@ -67,39 +64,6 @@ export default function ModelSettings({ config, onSaved }: Props) {
       setActiveId(r.active)
     } catch { /* 档案接口不可用时静默降级为单配置 */ }
   }, [])
-
-  const loadOpencode = useCallback(async () => {
-    setOpencodeLoading(true)
-    try {
-      setOpencode(await api.opencodeFreeModels())
-    } catch (e) {
-      setOpencode({
-        base_url: 'https://opencode.ai/zen/v1', anonymous: true, current_model: '',
-        models: [], reachable: false, error: (e as Error).message,
-        notice: '目录中的零价格模型可能限时开放，并受匿名额度、地区和数据政策限制。',
-      })
-    } finally {
-      setOpencodeLoading(false)
-    }
-  }, [])
-
-  const activateFreeModel = async (modelId: string) => {
-    setOpencodeSwitching(modelId)
-    setMsg('')
-    try {
-      const r = await api.activateOpencodeFreeModel(modelId)
-      const fresh = await api.config()
-      setForm(initialForm(fresh))
-      setActiveId(r.active)
-      setMsg(r.note || `已切换到 OpenCode 模型 ${modelId}`)
-      onSaved(r.note || `已切换到 OpenCode 模型 ${modelId}`)
-      await loadProfiles()
-    } catch (e) {
-      setMsg(`切换失败：${(e as Error).message}`)
-    } finally {
-      setOpencodeSwitching('')
-    }
-  }
 
   const probe = useCallback(async (url?: string, key?: string) => {
     setProbing(true)
@@ -118,7 +82,7 @@ export default function ModelSettings({ config, onSaved }: Props) {
     }
   }, [probeUrl, form.api_key])
 
-  useEffect(() => { void probe(); void loadProfiles(); void loadOpencode() }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void probe(); void loadProfiles() }, []) // eslint-disable-line react-hooks/exhaustive-deps
   // 切换档案或外部保存后刷新端点与参数；密钥输入始终留空
   useEffect(() => { setForm(initialForm(config)) }, [config])
 
@@ -189,8 +153,7 @@ export default function ModelSettings({ config, onSaved }: Props) {
     }
   }
 
-  const isOpencode = form.provider === 'opencode'
-  const isCloud = /^https?:\/\//.test(form.base_url) && !/127\.0\.0\.1|localhost/.test(form.base_url) && !isOpencode
+  const isCloud = /^https?:\/\//.test(form.base_url) && !/127\.0\.0\.1|localhost/.test(form.base_url)
 
   return (
     <div className="settings-panel">
@@ -207,35 +170,6 @@ export default function ModelSettings({ config, onSaved }: Props) {
 
       <ModelProfileCard />
 
-      {/* OpenCode Zen 匿名免费模型 */}
-      <section className="set-section">
-        <div className="set-head-row">
-          <div className="set-title">OpenCode Zen 匿名免费模型 <span className="set-title-tag">实时目录 · 无需密钥</span></div>
-          <button className="mini-btn" disabled={opencodeLoading}
-            onClick={() => void loadOpencode()}>{opencodeLoading ? '刷新中…' : '刷新目录'}</button>
-        </div>
-        {opencode?.reachable ? (
-          <div className="model-list opencode-model-list">
-            {opencode.models.length ? opencode.models.map((m) => {
-              const active = config.model.provider === 'opencode' && config.model.model_id === m.id
-              return (
-                <button key={m.id} disabled={!!opencodeSwitching}
-                  className={`model-option ${active ? 'selected' : ''}`}
-                  onClick={() => void activateFreeModel(m.id)}>
-                  <span className="mo-id">{m.name} <span className="free-badge">零价格</span></span>
-                  <span className="mo-meta">
-                    {m.id} · {m.context_window ? `${m.context_window} ctx` : '上下文未知'}
-                    {m.is_multimodal ? ' · 图像输入' : ''}
-                  </span>
-                  <span className="mo-check">{opencodeSwitching === m.id ? '…' : active ? '✓' : '↗'}</span>
-                </button>
-              )
-            }) : <div className="list-empty">当前目录没有输入和输出均零价的文本模型</div>}
-          </div>
-        ) : <div className="list-empty">{opencodeLoading ? '正在读取 OpenCode 实时目录…' : opencode?.error || 'OpenCode 目录暂不可用'}</div>}
-        <p className="set-hint">{opencode?.notice || '目录中的零价格模型可能限时开放，并受匿名额度、地区和数据政策限制。'} 点击模型即保存独立档案并切换；目录可读取不代表匿名对话额度一定可用。请勿发送敏感或机密内容。</p>
-      </section>
-
       {/* 配置档案 */}
       <section className="set-section">
         <div className="set-title">模型配置档案 <span className="set-title-tag">本地 / 联网一键切换</span></div>
@@ -246,7 +180,7 @@ export default function ModelSettings({ config, onSaved }: Props) {
                 <span className="profile-dot" />
                 <span className="profile-info">
                   <b>{p.name}</b>
-                  <small>{p.model.model_id} · {p.model.provider === 'opencode' ? 'OpenCode Zen' : p.model.provider === 'openai_compatible' ? 'OpenAI 兼容' : p.model.provider}</small>
+                  <small>{p.model.model_id} · {p.model.provider === 'openai_compatible' ? 'OpenAI 兼容' : p.model.provider}</small>
                 </span>
                 {id === activeId ? (
                   <span className="profile-active">启用中</span>
@@ -341,12 +275,11 @@ export default function ModelSettings({ config, onSaved }: Props) {
               placeholder="qwen3.5-4b-Q4_K_M" />
           </label>
           <label className="field">
-            <span>{isOpencode ? '匿名凭据' : 'API Key'} {isCloud && <b className="need-key">联网必填</b>}</span>
+            <span>API Key {isCloud && <b className="need-key">联网必填</b>}</span>
             <span className="key-input-wrap">
-              <input type={showKey ? 'text' : 'password'} value={isOpencode ? 'public' : form.api_key}
-                disabled={isOpencode}
+              <input type={showKey ? 'text' : 'password'} value={form.api_key}
                 onChange={(e) => set('api_key', e.target.value)}
-                placeholder={isOpencode ? 'public（OpenCode 匿名访问）' : config.model.api_key ? '已保存密钥（留空则不修改）' : isCloud ? 'sk-…' : 'local'} />
+                placeholder={config.model.api_key ? '已保存密钥（留空则不修改）' : isCloud ? 'sk-…' : 'local'} />
               <button className="key-eye" title={showKey ? '隐藏密钥' : '显示密钥'}
                 onClick={() => setShowKey((v) => !v)}>{showKey ? '◉' : '◌'}</button>
             </span>
@@ -357,7 +290,6 @@ export default function ModelSettings({ config, onSaved }: Props) {
               <option value="llamacpp">llama.cpp</option>
               <option value="ollama">Ollama</option>
               <option value="openai_compatible">OpenAI 兼容 / vLLM / 云 API</option>
-              <option value="opencode">OpenCode Zen（匿名免费）</option>
             </select>
           </label>
           <label className="field">

@@ -6,7 +6,7 @@ llama.cpp 推理控制要点（已调研 2026-10 版本）：
 - reasoning_effort: none（请求体级）
 - 响应中 reasoning_content 与 content 分离
 
-@author SparrowWork Contributors
+@author xiuca
 """
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from ..context.manager import (
     ReasoningMode,
     count_tokens,
 )
-from . import opencode
 
 
 @dataclass
@@ -108,8 +107,6 @@ class ModelAdapter:
         }
 
     def _request_headers(self, content_type: bool = False) -> dict[str, str]:
-        if self.provider == "opencode":
-            return opencode.request_headers(content_type)
         headers = {"Authorization": f"Bearer {self.api_key}"}
         if content_type:
             headers["Content-Type"] = "application/json"
@@ -159,23 +156,6 @@ class ModelAdapter:
                     )
             except Exception as e:
                 self.last_error = f"模型端点不可达：{self._error_text(e)}"
-
-            # 匿名免费目录只用于确认端点与模型元数据，不额外消耗一次对话额度。
-            # 工具能力未知时由 AgentLoop 走 JSON/ReAct 降级。
-            if self.provider == "opencode":
-                if isinstance(model_meta and model_meta.get("tool_call"), bool):
-                    tool_support = "native" if model_meta["tool_call"] else "text_only"
-                self.profile = ModelProfile(
-                    model_id=self.model_id,
-                    context_window=self.context_window,
-                    is_multimodal=vision,
-                    tool_call_support=tool_support,
-                    reasoning_family=family,
-                    provider=self.provider,
-                    is_local=False,
-                )
-                self.mode = self.profile.decide_mode(self.large_threshold, self.context_mode_setting)
-                return self.profile
 
             # 工具调用能力探测（发一次最小 tools 请求）
             try:
@@ -314,14 +294,6 @@ class ModelAdapter:
             error = {}
         error_type = str(error.get("type") or payload.get("type") or "")
         message = str(error.get("message") or "").strip()
-        if error_type == "FreeUsageLimitError" or "Free usage limit reached" in message:
-            return ("OpenCode 免费档现在会校验真实客户端身份（仅官方 opencode 客户端可匿名使用），"
-                    "第三方应用无法匿名调用；可在模型设置填入 OpenCode API Key（Go 订阅）切换到 "
-                    "zen 付费通道，或改用其他服务商（如 DeepSeek 官方 API）")
-        if error_type == "RegionError" or "not available in your country" in message.lower():
-            return "OpenCode 当前模型不在你所在地区开放"
-        if error_type in ("FreeTierError", "AuthenticationError") or "only be used from within opencode" in message.lower():
-            return "OpenCode 免费层当前仅允许官方客户端调用，无法从本应用接入"
         return message or f"服务端未返回错误详情（{error_type or resp.status_code}）"
 
     @staticmethod

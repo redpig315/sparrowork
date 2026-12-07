@@ -300,31 +300,15 @@ export interface AvailableModelsResponse {
   error: string | null
 }
 
-export interface OpenCodeFreeModel {
-  id: string
-  name: string
-  context_window: number | null
-  is_multimodal: boolean
-  owned_by: string
-  is_free: true
-  tool_call_support: boolean | null
-}
-
-export interface OpenCodeFreeModelsResponse {
-  base_url: string
-  anonymous: boolean
-  current_model: string
-  models: OpenCodeFreeModel[]
-  reachable: boolean
-  error: string | null
-  notice: string
-}
-
-/* ---------- Plan 模式（R9） ---------- */
 export interface PlanStep {
-  id: number; title: string; action: string
-  tools: string[]; risk: string; status?: string
+  id: number
+  title: string
+  action: string
+  tools: string[]
+  risk: string
+  status: string
 }
+
 export interface PlanView {
   id: string; session_id: string; task_id: string; goal: string; content: string
   plan: { goal: string; steps: PlanStep[]; risks: string[]; files: string[]; explore?: string }

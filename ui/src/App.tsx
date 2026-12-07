@@ -17,6 +17,10 @@ import './styles.css'
 
 const LOGO = '/logo-512.png'
 
+/** 单行超长截断：一行 base64/大输出可达数 MB，直接进 state 会压垮 WebView（白屏根因）。 */
+const clampLine = (s: string, max = 4000): string =>
+  s.length > max ? s.slice(0, max) + `…（已截断，原始长度 ${s.length} 字符）` : s
+
 /* ---------- 内联图标（无 emoji，保持专业风） ---------- */
 function Icon({ name, size = 16 }: { name: string; size?: number }) {
   const p: Record<string, ReactNode> = {
@@ -762,7 +766,7 @@ export default function App() {
         }
         else if (event === 'tool_output') {
           const cid = String(data.call_id || '')
-          const line = String(data.text ?? '')
+          const line = clampLine(String(data.text ?? ''))
           updateLast((m) => ({
             ...m,
             tools: (m.tools || []).map((t) => t.call_id === cid
@@ -781,7 +785,7 @@ export default function App() {
               duration_ms: Number(data.duration_ms || 0),
               command: String(data.command || ''), title: String(data.title || ''),
             }
-            const fallback = content ? content.split('\n').slice(0, 80) : []
+            const fallback = content ? content.split('\n').slice(0, 80).map((l) => clampLine(l)) : []
             if (idx >= 0) {
               const cur = tools[idx]
               tools[idx] = { ...cur, ...patch, output: cur.output?.length ? cur.output : fallback }
@@ -803,10 +807,10 @@ export default function App() {
             const path = String(targs.path || (data.meta as Record<string, unknown> | undefined)?.path || '')
             if (path) {
               const added = tname === 'write'
-                ? String(targs.content || '').split('\n').slice(0, 400)
-                : String(targs.new || '').split('\n').slice(0, 400)
+                ? String(targs.content || '').split('\n').slice(0, 400).map((l) => clampLine(l, 2000))
+                : String(targs.new || '').split('\n').slice(0, 400).map((l) => clampLine(l, 2000))
               const removed = tname === 'edit'
-                ? String(targs.old || '').split('\n').slice(0, 200)
+                ? String(targs.old || '').split('\n').slice(0, 200).map((l) => clampLine(l, 2000))
                 : []
               setDiffs((prev) => [...prev.slice(-9), { path, kind: tname as 'write' | 'edit', added, removed, at: Date.now() }])
               setPanelOpen(true)
@@ -817,7 +821,7 @@ export default function App() {
           if (tname === 'bash') {
             setTerminal((prev) => [...prev.slice(-19), {
               command: String(data.command || targs.command || ''),
-              lines: String(data.content || '').split('\n').slice(-200),
+              lines: String(data.content || '').split('\n').slice(-200).map((l) => clampLine(l)),
               ok: Boolean(data.ok), at: Date.now(),
             }])
           }
@@ -1448,7 +1452,7 @@ export default function App() {
                         ))}
                       </div>
                     )}
-                    {/* 工具执行过程在上，最终结论在下（对齐 OpenCode / WorkBuddy 的阅读顺序） */}
+                    {/* 工具执行过程在上，最终结论在下（对齐主流 agent 阅读顺序） */}
                     {!!m.tools?.length && (
                       <div className="tool-cards">
                         {m.tools.map((t, i) => (

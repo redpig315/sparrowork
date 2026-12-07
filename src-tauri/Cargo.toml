@@ -1,9 +1,9 @@
-﻿# SparrowWork —— Tauri 2 桌面壳
+# SparrowWork —— Tauri 2 桌面壳
 # 说明：已用 GNU host 工具链 + winlibs MinGW-w64 完成 tauri build，产出 NSIS 安装包。
 #       构建命令见 scripts/build_desktop_gnu.ps1（免管理员，不依赖 VS Build Tools）。
 [package]
 name = "sparrowwork"
-version = "0.9.1"
+version = "0.9.2"
 description = "SparrowWork 桌面壳"
 edition = "2021"
 
