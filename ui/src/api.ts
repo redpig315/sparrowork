@@ -41,6 +41,15 @@ async function j<T>(path: string, init?: RequestInit): Promise<T> {
   return r.json()
 }
 
+/** 前端渲染异常上报（ErrorBoundary 用）：失败静默，不影响界面。 */
+export function reportUiError(payload: { message: string; stack: string; component_stack: string; version: string }): void {
+  void fetch(BASE + '/api/ui/error', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, url: window.location.href }),
+  }).catch(() => { /* 上报失败忽略 */ })
+}
+
 /** 通用 SSE 读取（计划执行等非 chat 流复用 chat 的事件解析逻辑）。 */
 async function sse(path: string, body: unknown,
                    onEvent: (event: string, data: Record<string, unknown>) => void,

@@ -958,7 +958,7 @@ export default function App() {
     const bd = budget?.breakdown
     if (!bd) return `上下文 ${usage.used}/${usage.total}`
     if (bd.mode === 'large') return `大模型原生上下文 ${bd.context_window}（不做预算限制）`
-    const roles = Object.entries(bd.by_role)
+    const roles = Object.entries(bd.by_role || {})
       .filter(([, v]) => v > 0)
       .map(([k, v]) => `${k} ${v}`)
       .join(' / ')
@@ -1473,9 +1473,9 @@ export default function App() {
                           <span className="review-badge">{m.review.met ? '✓ 复核通过' : '⚠ 未完全满足'}</span>
                           {m.review.summary && <span className="review-summary">{m.review.summary}</span>}
                         </div>
-                        {!!m.review.gaps.length && (
+                        {(m.review.gaps || []).length > 0 && (
                           <ul className="review-gaps">
-                            {m.review.gaps.map((g, i) => <li key={i}>{g}</li>)}
+                            {(m.review.gaps || []).map((g, i) => <li key={i}>{g}</li>)}
                           </ul>
                         )}
                       </div>

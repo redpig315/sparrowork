@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { reportUiError } from './api'
 
 interface Props {
   children: ReactNode
@@ -22,8 +23,16 @@ export class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     // 记录组件栈，便于定位是哪个渲染分支崩溃
-    this.setState({ info: info.componentStack || '' })
-    console.error('[ErrorBoundary]', error, info.componentStack)
+    const componentStack = info.componentStack || ''
+    this.setState({ info: componentStack })
+    console.error('[ErrorBoundary]', error, componentStack)
+    // 自动上报到引擎（落盘 ui_errors.log），失败静默
+    reportUiError({
+      message: error?.message || String(error),
+      stack: error?.stack || '',
+      component_stack: componentStack,
+      version: '0.9.3',
+    })
   }
 
   render() {

@@ -2526,21 +2526,45 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
         })
         yield "data: [DONE]\n\n"
 
+    # 生产者-消费者：任务运行放在独立 asyncio.Task 中，客户端断开（崩溃恢复/重载）
+    # 不再取消运行——任务在后台继续跑完并照常写库，事件无人消费则自然丢弃。
+    producer_done = asyncio.Event()
+    queue: asyncio.Queue = asyncio.Queue()
     completed = False
 
-    async def scoped_stream():
+    async def producer():
         nonlocal completed
         try:
             with workspace_mod.workspace_scope(workspace_path):
                 async for chunk in sse_stream():
                     if chunk == "data: [DONE]\n\n":
                         completed = True
-                    yield chunk
+                    queue.put_nowait(chunk)
+        except asyncio.CancelledError:
+            _cancel_run_context(ctx)  # 显式取消（停止按钮等）才走这里
+        except Exception as e:
+            try:
+                queue.put_nowait(pack({"event": "error", "text": f"运行异常：{type(e).__name__}: {e}"}))
+            except Exception:
+                pass  # 事件投递失败不影响收尾
         finally:
-            # 客户端断开时取消服务端模型/工具，不能只中止本地 fetch。
-            if not completed:
-                _cancel_run_context(ctx)
+            queue.put_nowait(None)  # 结束哨兵
             release()
+
+    producer_task = asyncio.create_task(producer())
+
+    async def scoped_stream():
+        try:
+            while True:
+                chunk = await queue.get()
+                if chunk is None:
+                    producer_done.set()
+                    break
+                yield chunk
+        finally:
+            if not producer_task.done():
+                # 客户端断开：不取消，任务转后台继续跑完（结果照常入库）
+                pass
 
     return StreamingResponse(scoped_stream(), media_type="text/event-stream")
 
@@ -2548,6 +2572,28 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "mock": USE_MOCK, "adapter": _adapter.model_id if _adapter else None}
+
+
+@app.post("/api/ui/error")
+async def api_ui_error(payload: dict):
+    """前端 ErrorBoundary 上报渲染异常：落盘 data/logs/ui_errors.log 供定位白屏/崩溃根因。"""
+    try:
+        log_dir = config.ROOT / "data" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "time": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+            "message": str(payload.get("message") or "")[:2000],
+            "stack": str(payload.get("stack") or "")[:4000],
+            "component_stack": str(payload.get("component_stack") or "")[:6000],
+            "version": str(payload.get("version") or ""),
+            "url": str(payload.get("url") or ""),
+        }
+        with (log_dir / "ui_errors.log").open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        print(f"[ui-error] {entry['message'][:200]}", flush=True)
+        return {"ok": True}
+    except Exception as e:  # 上报失败不影响前端
+        return {"ok": False, "error": str(e)}
 
 
 def main():
