@@ -298,6 +298,129 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("s-plan", main._session_locks)
         self.assertEqual(main._active_runs, {})
 
+    async def test_plan_tool_whitelist_filters_unknown_and_empty(self) -> None:
+        """R10 P0：模型声明的非法工具名必须被过滤；空列表降级为只读工具集，绝不再传 None。"""
+        from .plan import _filter_tools, _normalize_plan, PlanningFailedError
+        # 非法工具被丢弃
+        self.assertEqual(_filter_tools(["read", "evil_tool", "bash"]), ["read", "bash"])
+        # 空列表降级为只读工具集
+        self.assertEqual(_filter_tools([]), list(("list_dir", "read", "grep", "system_info")))
+        # None / 非列表都降级为只读
+        self.assertEqual(_filter_tools(None), list(("list_dir", "read", "grep", "system_info")))
+        # 严格模式：步骤 < 2 抛 PlanningFailedError
+        with self.assertRaises(PlanningFailedError):
+            _normalize_plan("目标", {"steps": [{"action": "a"}]}, "", strict=True)
+        # 严格模式：action 空抛错
+        with self.assertRaises(PlanningFailedError):
+            _normalize_plan("目标", {"steps": [{"action": "a"}, {"title": ""}]}, "", strict=True)
+        # 正常多步通过
+        plan = _normalize_plan("目标", {
+            "steps": [
+                {"action": "读 main.py", "tools": ["read"]},
+                {"action": "改 main.py", "tools": ["edit", "evil"], "risk": "high"},
+            ]}, "", strict=True)
+        self.assertEqual(plan["steps"][1]["tools"], ["edit"])
+        self.assertEqual(plan["steps"][1]["risk"], "high")
+
+    async def test_plan_execute_skips_already_done_steps(self) -> None:
+        """R10 P0：断点恢复——上一次崩溃时已 done 的步骤不重复执行。"""
+        from .plan import plan_manager
+        plan_id = "plan_skip_test"
+        # 直接造一个 SQLite 行：第 1 步已 done，第 2 步 pending
+        db.create_plan(plan_id, "s-x", "", "目标", "text", {
+            "goal": "目标",
+            "steps": [
+                {"id": 1, "title": "已完成", "action": "a", "tools": ["read"], "risk": "low",
+                 "status": "done", "summary": "前一轮已完成"},
+                {"id": 2, "title": "待执行", "action": "b", "tools": ["read"], "risk": "low",
+                 "status": "pending"},
+            ],
+        })
+        db.update_plan(plan_id, status="approved")
+
+        called_steps: list[str] = []
+
+        class FakeLoop:
+            async def run(self, **kwargs):
+                called_steps.append(kwargs["user_input"])
+                yield SimpleNamespace(
+                    type="token", data={"text": "ok"},
+                    to_sse=lambda: {"event": "token", "text": "ok"},
+                )
+                yield SimpleNamespace(
+                    type="done", data={"content": "ok"},
+                    to_sse=lambda: {"event": "done", "content": "ok"},
+                )
+
+        chunks = [c async for c in plan_manager.execute(plan_id, FakeLoop(), adapter=None)]
+        step_ends = [e for e in chunks if e.get("event") == "plan_step_end"]
+        # 第 1 步应被跳过（skipped=True），第 2 步真的调 loop.run
+        self.assertTrue(step_ends[0].get("skipped"))
+        self.assertFalse(step_ends[1].get("skipped", False))
+        self.assertEqual(len(called_steps), 1)
+        self.assertIn("第 2", called_steps[0])
+
+    async def test_plan_regenerate_snapshots_previous_version(self) -> None:
+        """P2：regenerate 覆写前先把当前计划快照到 plan_versions。"""
+        from .plan import plan_manager
+        plan_id = "plan_snap_test"
+        db.create_plan(plan_id, "s-x", "", "旧目标", "旧内容", {
+            "goal": "旧目标", "steps": [{"id": 1, "title": "旧步骤", "action": "a",
+                                          "tools": ["read"], "risk": "low", "status": "pending"}],
+        })
+        db.update_plan(plan_id, decision="approve", feedback="f1")
+
+        # 直接调 snapshot 模拟 regenerate 前置动作
+        v1 = db.snapshot_plan_version(plan_id)
+        self.assertEqual(v1, 1)
+        versions = db.list_plan_versions(plan_id)
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["goal"], "旧目标")
+        self.assertEqual(versions[0]["decision"], "approve")
+
+        # 再快照一次，版本号递增
+        db.snapshot_plan_version(plan_id)
+        versions = db.list_plan_versions(plan_id)
+        self.assertEqual(len(versions), 2)
+        self.assertEqual(versions[0]["version_no"], 2)  # DESC 排序，最新在前
+
+    async def test_plan_step_events_are_recorded(self) -> None:
+        """P2：execute() 每步都会写 plan_step_events 结构化日志。"""
+        from .plan import plan_manager
+        plan_id = "plan_events_test"
+        db.create_plan(plan_id, "s-x", "", "目标", "text", {
+            "goal": "目标",
+            "steps": [
+                {"id": 1, "title": "第一步", "action": "a", "tools": ["read"],
+                 "risk": "low", "status": "pending"},
+                {"id": 2, "title": "第二步", "action": "b", "tools": ["read"],
+                 "risk": "low", "status": "pending"},
+            ],
+        })
+        db.update_plan(plan_id, status="approved")
+
+        class FakeLoop:
+            async def run(self, **kwargs):
+                yield SimpleNamespace(
+                    type="token", data={"text": "ok"},
+                    to_sse=lambda: {"event": "token", "text": "ok"},
+                )
+                yield SimpleNamespace(
+                    type="done", data={"content": "ok"},
+                    to_sse=lambda: {"event": "done", "content": "ok"},
+                )
+
+        chunks = [c async for c in plan_manager.execute(plan_id, FakeLoop(), adapter=None)]
+        events = db.list_plan_step_events(plan_id)
+        # 每步应有 step_start + step_end 两条，共 4 条
+        step_starts = [e for e in events if e["event"] == "step_start"]
+        step_ends = [e for e in events if e["event"] == "step_end"]
+        self.assertEqual(len(step_starts), 2)
+        self.assertEqual(len(step_ends), 2)
+        # 两条 step_end 都应 ok=True，summary 非空
+        self.assertTrue(all(e["ok"] for e in step_ends))
+        self.assertTrue(all(e["summary"] for e in step_ends))
+
     async def test_tool_result_and_argument_validation(self) -> None:
         self.assertEqual(ToolResult("ok").code, "ok")
         self.assertEqual(ToolResult("bad", ok=False).code, "tool_error")

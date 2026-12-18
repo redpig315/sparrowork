@@ -11,12 +11,12 @@ export interface PlanStepLite { title: string; detail?: string }
 
 export default function PlanProgress({ steps, progress, busy, onOpenTask }: {
   steps: PlanStepLite[]
-  progress: Record<number, 'running' | 'done'>
+  progress: Record<number, 'running' | 'done' | 'skipped'>
   busy: boolean
   onOpenTask?: () => void
 }) {
   const doneCount = useMemo(
-    () => steps.filter((_, i) => progress[i] === 'done').length,
+    () => steps.filter((_, i) => progress[i] === 'done' || progress[i] === 'skipped').length,
     [steps, progress],
   )
   if (!steps.length) return null
@@ -30,9 +30,12 @@ export default function PlanProgress({ steps, progress, busy, onOpenTask }: {
           const st = progress[i] || 'todo'
           return (
             <span key={i} className={`pp-step ${st}`} title={`${s.title}${s.detail ? `：${s.detail}` : ''}`}>
-              <i className="pp-mark">{st === 'done' ? '✓' : st === 'running' ? '●' : i + 1}</i>
+              <i className="pp-mark">
+                {st === 'done' ? '✓' : st === 'skipped' ? '↻' : st === 'running' ? '●' : i + 1}
+              </i>
               <span className="pp-title">{s.title}</span>
               {st === 'running' && <em className="pp-live">{busy ? '进行中' : '待继续'}</em>}
+              {st === 'skipped' && <em className="pp-live">已跳过</em>}
             </span>
           )
         })}

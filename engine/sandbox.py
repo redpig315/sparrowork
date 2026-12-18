@@ -18,7 +18,7 @@
 隔离层 = 受限令牌 + Job Object + 路径 jail + 危险命令交互式审批 + 超时中断；
 预留 Linux（Landlock/bwrap）接口。
 
-@author SparrowWork Contributors
+@author xiuca
 """
 from __future__ import annotations
 

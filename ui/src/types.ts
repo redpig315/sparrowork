@@ -307,6 +307,7 @@ export interface PlanStep {
   tools: string[]
   risk: string
   status: string
+  summary?: string  // R10：每步执行后的摘要（断点恢复时用）
 }
 
 export interface PlanView {
@@ -314,6 +315,7 @@ export interface PlanView {
   plan: { goal: string; steps: PlanStep[]; risks: string[]; files: string[]; explore?: string }
   status: string; decision: string; feedback: string
   created_at: string; updated_at: string
+  human_readable?: string  // R10：后端拼好的完整计划文本，前端直接渲染审批卡
 }
 
 /* ---------- 账本 / 自检 / 沙箱 / OCR / 子代理 ---------- */

@@ -1241,6 +1241,18 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 @keyframes ppPulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 .pp-title { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
 .pp-live { font-style: normal; font-size: 10px; color: var(--primary); }
+.pp-step.skipped { color: var(--text-3); border-style: dashed; background: transparent; }
+.pp-step.skipped .pp-live { color: var(--text-3); }
+
+/* ---------- R10 计划审批卡 ---------- */
+.plan-approval-card { margin: 0 20px 12px; border: 1px solid var(--primary-border); background: var(--primary-soft); border-radius: 10px; padding: 12px 14px; box-shadow: 0 2px 12px rgba(0,0,0,.06); }
+.pa-header { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); margin-bottom: 8px; }
+.pa-header b { margin-right: auto; }
+.pa-status { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
+.pa-content { margin: 0 0 10px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; font-family: var(--mono); font-size: 12px; line-height: 1.6; color: var(--text-2); max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.pa-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.btn.danger { background: #fff; border-color: #d33; color: #d33; }
+.btn.danger:hover { background: #d33; color: #fff; }
 
 /* ---------- B5 遥测条 ---------- */
 .telemetry { display: flex; align-items: center; justify-content: center; gap: 8px; border: none; background: transparent; padding: 4px 12px; cursor: pointer; color: var(--text-3); }

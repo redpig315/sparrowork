@@ -11,7 +11,7 @@ import PlanProgress from './PlanProgress'
 import type { SettingsTab } from './SettingsCenter'
 import type {
   ArtifactDiff, Attachment, BudgetResponse, ChatMsg, ConfigResponse, DocInfo, EnvironmentInfo, ModelProfile,
-  PermissionDecision, PersonaInfo, ProfilesResponse, Session, SkillInfo, Task, TaskMemory, TerminalEntry, ToolCall, UIPreferences, UsageInfo,
+  PermissionDecision, PersonaInfo, PlanView, ProfilesResponse, Session, SkillInfo, Task, TaskMemory, TerminalEntry, ToolCall, UIPreferences, UsageInfo,
 } from './types'
 import './styles.css'
 
@@ -243,7 +243,10 @@ export default function App() {
   const [cmdMenu, setCmdMenu] = useState<null | { kind: 'slash' | 'at'; query: string; index: number }>(null)
   const [atItems, setAtItems] = useState<Array<{ label: string; sub: string; value: string }>>([])
   // B4 规划步骤进度联动
-  const [planProgress, setPlanProgress] = useState<Record<number, 'running' | 'done'>>({})
+  const [planProgress, setPlanProgress] = useState<Record<number, 'running' | 'done' | 'skipped'>>({})
+  // R10 计划审批卡：后端在首轮对话生成 plan_generated 事件后弹出来，等用户三态审批
+  const [planApproval, setPlanApproval] = useState<PlanView | null>(null)
+  const [planDecisionBusy, setPlanDecisionBusy] = useState(false)
   // B5 遥测条展开
   const [teleOpen, setTeleOpen] = useState(false)
 
@@ -496,6 +499,65 @@ export default function App() {
       setStatus(`生成规划失败：${(e as Error).message}`)
     } finally {
       setPlanGenerating(false)
+    }
+  }
+
+  // R10 计划三态审批：approve 进入执行 / keep_planning 带反馈重规划 / refuse 终止
+  const decidePlan = async (decision: 'approve' | 'keep_planning' | 'refuse') => {
+    if (!planApproval) return
+    let feedback = ''
+    if (decision === 'keep_planning') {
+      feedback = window.prompt('请输入对这份计划的修改意见（将作为重新规划的依据）：', '') || ''
+      if (!feedback) return
+    }
+    setPlanDecisionBusy(true)
+    try {
+      const r = await api.decidePlan(planApproval.id, decision, feedback)
+      setPlanApproval(null)
+      if (decision === 'approve') {
+        setToast('已批准。下一轮对话将按这份计划执行。')
+      } else if (decision === 'refuse') {
+        setToast('已拒绝这份计划。')
+      } else {
+        // keep_planning：后端会重新生成，再次弹审批卡
+        setPlanApproval(r.plan)
+        setToast('已按你的意见重新规划，请审批新版。')
+      }
+      setTimeout(() => setToast(''), 2500)
+      await refresh()
+    } catch (e) {
+      setStatus(`审批失败：${(e as Error).message}`)
+    } finally {
+      setPlanDecisionBusy(false)
+    }
+  }
+
+  // R10 直接手动执行已批准计划（用户不想再发一轮消息）
+  const executeApprovedPlan = async () => {
+    if (!planApproval) return
+    setPlanDecisionBusy(true)
+    try {
+      setStatus('计划已批准，开始执行…')
+      setPlanApproval(null)
+      await api.executePlan(planApproval.id, (e, d) => {
+        // 复用主对话 SSE 处理逻辑的最小子集：plan_* 事件透传到状态栏
+        if (e === 'plan_step_end') {
+          setPlanProgress((prev) => ({
+            ...prev,
+            [Number(d.index) - 1]: d.skipped ? 'skipped' : d.ok ? 'done' : 'running',
+          }))
+        } else if (e === 'plan_step_start') {
+          setPlanProgress((prev) => ({ ...prev, [Number(d.index) - 1]: 'running' }))
+          setStatus(`执行步骤 ${d.index}/${d.total}：${String(d.title || '')}`)
+        } else if (e === 'plan_done') {
+          setStatus(String(d.text || '计划执行完成'))
+        }
+      })
+    } catch (e) {
+      setStatus(`执行失败：${(e as Error).message}`)
+    } finally {
+      setPlanDecisionBusy(false)
+      await refresh()
     }
   }
 
@@ -851,6 +913,25 @@ export default function App() {
             : event === 'plan_step_end' ? `步骤 ${data.index} ${data.ok ? '完成' : '失败'}`
             : String(data.text || '')
           setStatus(`计划 · ${label}`)
+          // R10：步骤进度联动（含 skipped 断点续跑标记）
+          if (event === 'plan_step_start') {
+            setPlanProgress((prev) => ({ ...prev, [Number(data.index) - 1]: 'running' }))
+          } else if (event === 'plan_step_end') {
+            const idx = Number(data.index) - 1
+            setPlanProgress((prev) => ({
+              ...prev,
+              [idx]: data.skipped ? 'skipped' : data.ok ? 'done' : 'running',
+            }))
+          }
+        }
+        else if (event === 'plan_generated' || event === 'plan_awaiting_approval') {
+          // R10：后端首轮对话生成计划后直接弹审批卡，等用户 approve / keep_planning / refuse。
+          // plan_generated 是新生成的；plan_awaiting_approval 是已有待审批计划的提醒。
+          const pv = data.plan as PlanView | undefined
+          if (pv) {
+            setPlanApproval(pv)
+            setStatus(String(data.text || (event === 'plan_generated' ? '已生成计划，请审批' : '已有待审批计划')))
+          }
         }
         else if (event === 'step_start') {
           const idx = Number(data.index), total = Number(data.total)
@@ -1369,6 +1450,40 @@ export default function App() {
         {view === 'chat' && planSteps.length > 0 && (
           <PlanProgress steps={planSteps} progress={planProgress} busy={busy}
             onOpenTask={() => { if (currentTask) void openTaskDetail(currentTask) }} />
+        )}
+        {/* R10：计划审批卡——后端在首轮对话生成 plan_generated 后弹出 */}
+        {view === 'chat' && planApproval && (
+          <div className="plan-approval-card" role="dialog" aria-label="计划审批">
+            <div className="pa-header">
+              <Icon name="wrench" size={16} />
+              <b>计划待审批</b>
+              <span className="pa-status">状态：{planApproval.status}</span>
+              <button className="icon-btn" title="关闭（稍后仍可在任务详情里审批）"
+                onClick={() => setPlanApproval(null)}>
+                <Icon name="x" size={14} />
+              </button>
+            </div>
+            <pre className="pa-content">{planApproval.human_readable || planApproval.content}</pre>
+            <div className="pa-actions">
+              <button className="btn primary" disabled={planDecisionBusy}
+                onClick={() => void decidePlan('approve')}>
+                ✓ 批准并执行
+              </button>
+              <button className="btn" disabled={planDecisionBusy}
+                onClick={() => void decidePlan('keep_planning')}>
+                ✎ 要求重新规划
+              </button>
+              <button className="btn danger" disabled={planDecisionBusy}
+                onClick={() => void decidePlan('refuse')}>
+                ✕ 拒绝
+              </button>
+              <button className="btn ghost" disabled={planDecisionBusy || planApproval.status !== 'approved'}
+                title="已批准时，可直接执行，不必再发一轮消息"
+                onClick={() => void executeApprovedPlan()}>
+                ▶ 立即执行
+              </button>
+            </div>
+          </div>
         )}
         {view === 'trace' ? (
           /* B1：轨迹视图——按轮 / 块 / 记录三层展开 run_events */

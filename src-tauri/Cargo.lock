@@ -3222,7 +3222,7 @@ dependencies = [
 
 [[package]]
 name = "sparrowwork"
-version = "0.8.2"
+version = "0.9.4"
 dependencies = [
  "serde",
  "serde_json",

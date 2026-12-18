@@ -86,6 +86,29 @@ def init_db() -> None:
             created_at TEXT DEFAULT (datetime('now','localtime')),
             updated_at TEXT DEFAULT (datetime('now','localtime'))
         );
+        CREATE TABLE IF NOT EXISTS plan_versions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id TEXT NOT NULL,
+            version_no INTEGER NOT NULL,
+            goal TEXT DEFAULT '',
+            content TEXT DEFAULT '',
+            plan_json TEXT DEFAULT '{}',
+            decision TEXT DEFAULT '',
+            feedback TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY(plan_id) REFERENCES plans(id)
+        );
+        CREATE TABLE IF NOT EXISTS plan_step_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            step_title TEXT DEFAULT '',
+            event TEXT NOT NULL,
+            summary TEXT DEFAULT '',
+            ok INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY(plan_id) REFERENCES plans(id)
+        );
         CREATE TABLE IF NOT EXISTS usage_ledger (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT,
@@ -127,6 +150,8 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_ledger_session ON usage_ledger(session_id);
         CREATE INDEX IF NOT EXISTS idx_mem_task ON task_memories(task_id);
         CREATE INDEX IF NOT EXISTS idx_events_run ON run_events(run_id, id);
+        CREATE INDEX IF NOT EXISTS idx_plan_versions_plan ON plan_versions(plan_id, version_no);
+        CREATE INDEX IF NOT EXISTS idx_plan_step_events_plan ON plan_step_events(plan_id, step_index);
         CREATE INDEX IF NOT EXISTS idx_spills_run ON spills(run_id, id);
         CREATE TABLE IF NOT EXISTS step_states (
             doc_id TEXT NOT NULL,
@@ -578,6 +603,104 @@ def update_plan(plan_id: str, **fields) -> None:
 def delete_plan(plan_id: str) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM plans WHERE id=?", (plan_id,))
+
+
+def try_transition_plan_status(plan_id: str, expected: tuple[str, ...], next_status: str) -> bool:
+    """原子状态转移（并发执行锁核心）。
+
+    只有当当前 status 在 expected 元组里时才更新为 next_status，返回 True；
+    否则返回 False。SQLite 单条 UPDATE ... WHERE status IN (...) 是原子的，
+    可以用来防止同一 plan 被两个请求同时 execute。
+    """
+    if not expected:
+        return False
+    placeholders = ",".join("?" * len(expected))
+    with connect() as conn:
+        cur = conn.execute(
+            f"UPDATE plans SET status=?, updated_at=datetime('now','localtime') "
+            f"WHERE id=? AND status IN ({placeholders})",
+            (next_status, plan_id, *expected),
+        )
+        return cur.rowcount > 0
+
+
+def update_plan_keep_identity(plan_id: str, goal: str, content: str, plan_json: dict) -> None:
+    """regenerate 专用更新：保留原 created_at / decision / feedback，只替换计划内容。
+
+    原 create_plan 用 INSERT OR REPLACE 会把整行重建，丢创建时间和审批历史；
+    这个函数只更新 goal/content/plan_json/updated_at，不触碰其他字段。
+    """
+    with connect() as conn:
+        conn.execute(
+            "UPDATE plans SET goal=?, content=?, plan_json=?, updated_at=datetime('now','localtime') "
+            "WHERE id=?",
+            (goal, content, json.dumps(plan_json, ensure_ascii=False), plan_id),
+        )
+
+
+# ---------- 计划版本快照（P2） ----------
+def snapshot_plan_version(plan_id: str) -> int:
+    """把 plans 行当前内容快照到 plan_versions，返回版本号。
+
+    在 regenerate 覆写前调用一次，保留上一版计划。version_no 从 1 开始递增。
+    """
+    plan = get_plan(plan_id)
+    if not plan:
+        return 0
+    with connect() as conn:
+        cur = conn.execute(
+            "SELECT COALESCE(MAX(version_no),0) FROM plan_versions WHERE plan_id=?",
+            (plan_id,),
+        )
+        next_no = int(cur.fetchone()[0] or 0) + 1
+        conn.execute(
+            "INSERT INTO plan_versions (plan_id, version_no, goal, content, plan_json, decision, feedback) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (plan_id, next_no, plan.get("goal", ""), plan.get("content", ""),
+             json.dumps(plan.get("plan") or {}, ensure_ascii=False),
+             plan.get("decision", ""), plan.get("feedback", "")),
+        )
+        return next_no
+
+
+def list_plan_versions(plan_id: str) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT version_no, goal, content, plan_json, decision, feedback, created_at "
+            "FROM plan_versions WHERE plan_id=? ORDER BY version_no DESC",
+            (plan_id,),
+        ).fetchall()
+    return [
+        {"version_no": r[0], "goal": r[1], "content": r[2],
+         "plan": json.loads(r[3] or "{}"), "decision": r[4],
+         "feedback": r[5], "created_at": r[6]}
+        for r in rows
+    ]
+
+
+# ---------- 步骤执行结构化日志（P2） ----------
+def record_plan_step_event(plan_id: str, step_index: int, step_title: str,
+                           event: str, summary: str = "", ok: bool = True) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO plan_step_events (plan_id, step_index, step_title, event, summary, ok) "
+            "VALUES (?,?,?,?,?,?)",
+            (plan_id, step_index, step_title, event, summary[:2000], 1 if ok else 0),
+        )
+
+
+def list_plan_step_events(plan_id: str) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT step_index, step_title, event, summary, ok, created_at "
+            "FROM plan_step_events WHERE plan_id=? ORDER BY id ASC",
+            (plan_id,),
+        ).fetchall()
+    return [
+        {"step_index": r[0], "step_title": r[1], "event": r[2],
+         "summary": r[3], "ok": bool(r[4]), "created_at": r[5]}
+        for r in rows
+    ]
 
 
 # ---------- 预算计量账本（P3） ----------

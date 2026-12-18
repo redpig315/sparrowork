@@ -1047,35 +1047,59 @@ async def api_list_mcp():
     return _mcp_view()
 
 
-@app.post("/api/mcp/servers")
-async def api_save_mcp(body: dict):
-    """新增或更新 MCP 服务配置，并立即重连拉取工具。"""
-    sid = str(body.get("id") or "").strip()
-    if not sid:
-        raise HTTPException(400, "需要 id")
-    transport = str(body.get("transport") or ("http" if body.get("url") else "stdio"))
+def _normalize_mcp_entry(scfg: dict) -> dict[str, Any]:
+    """把通用 mcpServers JSON 条目（Claude/Cherry/WorkBuddy 风格）转成引擎内部格式。
+
+    兼容：transport 由 url 推断；disabled 字段取反为 enabled。
+    """
+    transport = str(scfg.get("transport") or ("http" if scfg.get("url") else "stdio"))
     entry: dict[str, Any] = {
         "transport": transport,
-        "enabled": body.get("enabled", True),
+        "enabled": not scfg.get("disabled", False),
     }
     if transport == "http":
-        if not body.get("url"):
+        if not scfg.get("url"):
             raise HTTPException(400, "HTTP 服务需要 url")
-        entry["url"] = body["url"]
-        if isinstance(body.get("headers"), dict):
-            entry["headers"] = body["headers"]
+        entry["url"] = scfg["url"]
+        if isinstance(scfg.get("headers"), dict):
+            entry["headers"] = scfg["headers"]
     else:
-        if not body.get("command"):
-            raise HTTPException(400, "stdio 服务需要 command")
-        entry["command"] = body["command"]
-        entry["args"] = body.get("args") or []
-        if isinstance(body.get("env"), dict):
-            entry["env"] = body["env"]
+        if not scfg.get("command"):
+            raise HTTPException(400, "stdio 服务缺少 command")
+        entry["command"] = scfg["command"]
+        entry["args"] = list(scfg.get("args") or [])
+        if isinstance(scfg.get("env"), dict):
+            entry["env"] = scfg["env"]
+    return entry
+
+
+@app.post("/api/mcp/servers")
+async def api_save_mcp(body: dict):
+    """新增或更新 MCP 服务配置，并立即重连拉取工具。
+
+    支持两种入参：扁平格式 {id, transport, command/args/env 或 url/headers}；
+    以及标准包装格式 {"mcpServers": {id: {command, args, env} 或 {url}}}（批量导入）。
+    """
     cfg = config.load_config()
     ext = cfg.get("extensions") or {}
     mcp_cfg = dict(ext.get("mcp") or {})
     servers = dict(mcp_cfg.get("servers") or {})
-    servers[sid] = entry
+    changed = False
+    if isinstance(body.get("mcpServers"), dict):
+        # 标准 mcpServers 包装格式：批量导入/覆盖
+        for sid, scfg in body["mcpServers"].items():
+            if not isinstance(scfg, dict):
+                continue
+            servers[str(sid).strip()] = _normalize_mcp_entry(scfg)
+            changed = True
+        if not changed:
+            raise HTTPException(400, "mcpServers 中没有有效条目")
+    else:
+        sid = str(body.get("id") or "").strip()
+        if not sid:
+            raise HTTPException(400, "需要 id")
+        servers[sid] = _normalize_mcp_entry(body)
+        changed = True
     mcp_cfg["servers"] = servers
     ext["mcp"] = mcp_cfg
     config.save_config({"extensions": ext}, replace={"extensions"})
@@ -1393,68 +1417,21 @@ def _repair_truncated_json(s: str) -> str:
 
 
 async def generate_task_plan(tid: str) -> dict:
-    """在任务工作区作用域内生成规划，后台调用同样遵守目录边界。"""
-    task = db.get_task(tid)
-    if not task:
-        raise HTTPException(404, "任务不存在")
-    try:
-        workspace_path = workspace_mod.task_workspace(task)
-    except workspace_mod.WorkspaceError as exc:
-        raise HTTPException(400, str(exc))
-    with workspace_mod.workspace_scope(workspace_path):
-        return await _generate_task_plan(tid)
+    """【已废弃 / deprecated】R3 旧规划路径。
 
+    历史上这个函数在对话流里现场生成 task.meta.plan 并直接注入 system 让
+    AgentLoop 继续执行——没有任何用户审批节点，正是用户反馈「没让我确认就
+    执行了」的根源。现已统一切到 engine/plan.py 的 PlanManager：生成计划 →
+    三态审批 → 批准后才执行。
 
-async def _generate_task_plan(tid: str) -> dict:
-    """需求驱动的任务规划（R3）：LLM 生成 目标/决策点/步骤/验收标准，存 tasks.meta.plan。
-
-    需求为空或模型不可用时返回明确原因，不静默失败。
+    保留这个空壳函数只是为了不炸掉老调用点的 import；新代码不应再调用它。
+    真正的规划入口：plan_manager.create() + /api/plan/{id}/decide。
     """
-    task = db.get_task(tid)
-    if not task:
-        raise HTTPException(404, "任务不存在")
-    meta = dict(task.get("meta") or {})
-    requirement = str(meta.get("requirement") or task.get("goal") or "").strip()
-    if not requirement:
-        raise HTTPException(400, "请先填写需求描述（或任务目标）再生成规划")
-    if not _adapter:
-        await _reconnect()
-    if not _adapter:
-        raise HTTPException(500, "模型不可用，无法生成规划")
-
-    # 工作区现状注入：规划步骤要落到该任务的真实文件与模块上，而不是通用模板
-    ws_lines: list[str] = []
-    try:
-        root = Path(str(workspace_mod.task_workspace(task)))
-        if root.is_dir():
-            for p in sorted(root.iterdir())[:30]:
-                ws_lines.append(("[目录] " if p.is_dir() else "[文件] ") + p.name)
-    except Exception:
-        pass
-    ws_block = ("\n工作区现有内容：\n" + "\n".join(ws_lines)) if ws_lines else ""
-
-    prompt = (
-        "你是资深项目规划专家。根据下面的任务需求与工作区现状，为这个任务量身设计一份结构化规划。\n"
-        "要求：步骤必须结合需求落到具体文件/模块/产出上（写明对象），"
-        "禁止「分析需求」「编写代码」这类放到任何任务都成立的空泛步骤。\n"
-        "只输出一个紧凑的单行 JSON（不要换行、不要缩进、不要多余文字），格式：\n"
-        '{"goal":"一句话目标","decisions":["关键决策/取舍"],"steps":[{"title":"步骤","detail":"怎么做"}],'
-        '"acceptance":["验收标准"],"risks":["风险与对策"]}\n'
-        "steps 数组按任务实际复杂度给出（简单任务 3~5 项，复杂任务可到 10 项），每项不超过 60 字，确保 JSON 完整闭合。\n\n"
-        f"任务名称：{task.get('title')}\n需求描述：{requirement}{ws_block}"
+    raise HTTPException(
+        410,
+        "R3 旧规划接口已废弃：请改用 /api/plan/create 生成计划，"
+        "再通过 /api/plan/{plan_id}/decide 批准后执行。",
     )
-    import json as _json
-    r = await _adapter.chat(
-        [{"role": "system", "content": "你是资深项目规划专家，只输出一个完整的单行 JSON。"},
-         {"role": "user", "content": prompt}],
-        reasoning=ReasoningMode.OFF, max_tokens=1600,
-    )
-    raw = r.content or ""
-    plan = _parse_plan_json(raw)
-    meta["plan"] = plan
-    meta["plan_updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-    db.update_task(tid, meta=meta)
-    return db.get_task(tid)
 
 
 @app.post("/api/tasks")
@@ -1484,21 +1461,9 @@ async def api_create_task(body: dict = {}):
         _adapter.reasoning_setting if _adapter else "off",
         task_id=tid,
     )
-    # 有需求描述时后台自动生成任务规划（R3），创建接口立即返回不被阻塞
-    if requirement:
-        spawn_bg(_safe_generate_plan(tid))
+    # 注意：不再后台自动生成 R3 规划。规划改由 PlanManager 在首轮对话时触发，
+    # 用户审批前不会进入执行。
     return {"id": tid, "session_id": sid, "task": db.get_task(tid)}
-
-
-async def _safe_generate_plan(tid: str) -> None:
-    try:
-        await generate_task_plan(tid)
-    except Exception as e:  # 规划失败不影响任务创建，把原因写进 meta 便于 UI 提示
-        task = db.get_task(tid)
-        if task:
-            meta = dict(task.get("meta") or {})
-            meta["plan_error"] = str(e)
-            db.update_task(tid, meta=meta)
 
 
 # ---------- 任务完成复核（F-44）：执行完毕自动对照用户要求自查 ----------
@@ -1634,13 +1599,36 @@ async def api_update_task(tid: str, body: dict):
 
 @app.post("/api/tasks/{tid}/plan")
 async def api_task_plan(tid: str, body: dict = {}):
-    """生成 / 重新生成任务规划（需求驱动）。"""
+    """生成 / 重新生成任务规划（已切到 PlanManager 三态审批）。
+
+    保留旧路径只是为了兼容前端老按钮；实际上等价于调 /api/plan/create，
+    生成后状态为 awaiting_approval，必须再调 /api/plan/{id}/decide(approve) 才会执行。
+    """
+    from .plan import plan_manager
+    if not _adapter:
+        await _reconnect()
+    task = db.get_task(tid)
+    if not task:
+        raise HTTPException(404, "任务不存在")
     if str(body.get("requirement") or "").strip():
-        task = db.get_task(tid)
         meta = dict(task.get("meta") or {})
         meta["requirement"] = str(body["requirement"]).strip()
         db.update_task(tid, meta=meta)
-    return await generate_task_plan(tid)
+        task = db.get_task(tid)
+    goal = str(body.get("goal") or task.get("goal") or "").strip()
+    tmeta = task.get("meta") or {}
+    req = str(tmeta.get("requirement") or "").strip()
+    if req and req not in goal:
+        goal = f"{goal}\n任务需求描述：{req}" if goal else req
+    if not goal:
+        raise HTTPException(400, "请先填写任务需求或目标，再生成规划")
+    sid = str(body.get("session_id") or "")
+    try:
+        with workspace_mod.workspace_scope(workspace_mod.task_workspace(task)):
+            v = await plan_manager.create(goal, sid, tid, _adapter)
+    except workspace_mod.WorkspaceError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "plan": v, "task": db.get_task(tid)}
 
 
 @app.get("/api/tasks/{tid}/memories")
@@ -2125,13 +2113,24 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
             ctx_lines.append(f"任务目标：{task['goal']}")
         if meta0.get("requirement"):
             ctx_lines.append(f"需求描述：{meta0['requirement']}")
-        plan0 = meta0.get("plan") or {}
-        if plan0.get("goal"):
-            ctx_lines.append(f"任务规划目标：{plan0['goal']}")
-        step_titles = [s.get("title") for s in (plan0.get("steps") or [])
-                       if isinstance(s, dict) and s.get("title")]
-        if step_titles:
-            ctx_lines.append("规划步骤：" + " → ".join(step_titles[:8]))
+        # 规划上下文：从 PlanManager 取该任务最新已批准的计划注入 system，
+        # 让 AgentLoop 知道自己在按哪份计划推进。旧 meta.plan 字段不再读取。
+        try:
+            recent = db.list_plans(task_id, limit=5)
+        except Exception:
+            recent = []
+        approved_plan = next(
+            (p for p in recent if p.get("status") in ("approved", "building")),
+            None,
+        )
+        if approved_plan:
+            plan_json = approved_plan.get("plan") if isinstance(approved_plan.get("plan"), dict) else {}
+            if plan_json.get("goal"):
+                ctx_lines.append(f"任务规划目标：{plan_json['goal']}")
+            step_titles = [s.get("title") for s in (plan_json.get("steps") or [])
+                           if isinstance(s, dict) and s.get("title")]
+            if step_titles:
+                ctx_lines.append("已批准的规划步骤：" + " → ".join(step_titles[:8]))
         # 记忆注入前先归一化去重（蒸馏可能产生语义相同的重复条目），manual 手动记忆优先
         task_mems = db.list_task_memories(task_id, limit=30)
         seen_mem: set[str] = set()
@@ -2303,33 +2302,49 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
                         f"已附带 {len(images)} 张图片，但当前模型画像为纯文本，未送入视觉通道；"
                         "可切换到多模态模型，或安装 Tesseract 后走 OCR 降级。"})
 
-        # R3 规划前置：任务有需求/目标但还没有规划时，先现场生成——
-        # agent 按规划推进、用户能在对话流里看到规划过程（而不是直接闷头执行）。
+        # Plan 模式前置（R9 三态审批）：任务【有显式需求】但还没有 awaiting_approval
+        # 或 approved 的 plan 时——本轮先生成一份完整计划推给用户，然后立刻结束，
+        # 不调用 AgentLoop、不写文件。等用户在审批点 approve 后再继续对话。
+        # 这是对旧 R3「现场生成 plan + 注入 system + 静默继续执行」的直接替换。
+        # 触发条件只看 meta.requirement（用户显式填写的需求描述），不看 task.goal——
+        # goal 可能是 DB 初始化时给 task_default 灌的占位符，不该强迫审批。
         if task:
+            from .plan import plan_manager
             tmeta = task.get("meta") or {}
-            has_req = str(tmeta.get("requirement") or task.get("goal") or "").strip()
-            plan0 = tmeta.get("plan") if isinstance(tmeta.get("plan"), dict) else {}
-            if has_req and not (plan0 or {}).get("steps"):
+            has_req = str(tmeta.get("requirement") or "").strip()
+            recent_plans = db.list_plans(task_id, limit=5) if task_id else []
+            active_plan = next(
+                (p for p in recent_plans
+                 if p.get("status") in ("awaiting_approval", "approved", "building")),
+                None,
+            )
+            if has_req and active_plan is None:
+                goal_for_plan = has_req
+                if question and question not in goal_for_plan:
+                    goal_for_plan = f"{question}\n任务需求描述：{has_req}"
                 try:
-                    t2 = await generate_task_plan(task_id)
-                    p2 = ((t2.get("meta") or {}).get("plan") or {})
-                    steps2 = [str(s.get("title")) for s in (p2.get("steps") or [])
-                              if isinstance(s, dict) and s.get("title")]
-                    if steps2:
-                        yield pack({"event": "notice", "text":
-                                    f"已生成任务规划（{len(steps2)} 步）：{' → '.join(steps2)}，本轮按规划推进。"})
-                        plan_lines = [f"目标：{p2.get('goal', '')}"]
-                        plan_lines += [f"{i}. {s.get('title')}：{s.get('detail', '')}"
-                                       for i, s in enumerate(p2.get("steps") or [], 1)]
-                        acc = [str(x) for x in (p2.get("acceptance") or []) if x]
-                        if acc:
-                            plan_lines.append("验收标准：" + "；".join(acc))
-                        history.append(ChatMessage(role="system", content=(
-                            "[任务规划] 本轮执行请参照下面的规划逐步推进，"
-                            "完成关键步骤后简要汇报进度。\n" + "\n".join(plan_lines))))
+                    with workspace_mod.workspace_scope(workspace_path):
+                        plan_view = await plan_manager.create(
+                            goal_for_plan, session_id, task_id, _adapter,
+                        )
                 except Exception as e:
-                    yield pack({"event": "notice", "text":
-                                f"任务规划生成失败（不影响本轮执行）：{str(e)[:120]}"})
+                    yield pack({"event": "error",
+                                "text": f"生成计划失败：{str(e)[:200]}"})
+                    yield "data: [DONE]\n\n"
+                    return
+                # 完整计划推给前端审批卡：human_readable 已经拼好目标/步骤/风险。
+                yield pack({"event": "plan_generated", "plan": plan_view,
+                            "text": "已为该任务生成一份计划，请审批后再执行。"})
+                yield "data: [DONE]\n\n"
+                return
+            elif active_plan is not None and active_plan.get("status") == "awaiting_approval":
+                # 已生成但还没批：不要再调模型，直接把当前计划再推一次提醒用户。
+                try:
+                    pv = plan_manager.view(active_plan["id"])
+                    yield pack({"event": "plan_awaiting_approval", "plan": pv,
+                                "text": "该任务已有一份待审批计划，请先批准、拒绝或要求重新规划。"})
+                except Exception:
+                    pass
 
         # 超限文档分步自动编排（R7 / P1 收尾①）：仅小模型模式自动触发，
         # 大模型按设计不做上下文控制。多文档时取第一个超限文档走分步。

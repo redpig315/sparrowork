@@ -21,9 +21,10 @@
 - **任务文档库**：文档按任务维度上传管理（PDF/Word/PPT/Excel），大纲索引 + 关键词检索工具
 - **技能系统（SKILL.md）**：渐进加载（平时只注入简介，命中才注入全文）；支持 **ZIP / 文件夹导入**，技能可携带脚本，注入时自动列出可执行脚本清单；对话输入框支持 `/技能名` 或 `@技能` 唤醒
 - **专家系统**：角色提示词 + 关联技能包，激活后接管对话，支持关键词唤醒
-- **MCP 接入**：本地 stdio 进程与远程 HTTP（Streamable HTTP / SSE），工具自动并入 Agent 工具列表，支持"唤醒模式"自动连接
+- **MCP 接入**：本地 stdio 进程与远程 HTTP（Streamable HTTP / SSE），工具自动并入 Agent 工具列表；支持直接粘贴标准 `mcpServers` JSON 一键导入（兼容 Claude 等主流格式，含环境变量），UI 表单亦支持逐项填写
 - **pip 工具**：执行任务缺 Python 模块时先检查再自动安装
-- **模型灵活接入**：llama.cpp / Ollama / OpenAI 兼容端点 / OpenCode Zen，多 Profile 热切换，429 自动退避重试
+- **模型灵活接入**：llama.cpp / Ollama / OpenAI 兼容端点，多 Profile 热切换，429 自动退避重试
+- **Plan 模式（任务规划）**：复杂任务先只读探索并生成分步计划 → 人工三态审批（批准 / 带反馈重新规划 / 拒绝）→ 批准后逐步执行；计划持久化到 SQLite，跨重启可断点续跑；步骤工具白名单 + 风险分级 + 版本快照，执行进度实时勾选联动
 
 ### 桌面体验
 - Tauri 2 独立打包（PyInstaller onedir 引擎 + WebView 前端），无 CMD 弹窗（CREATE_NO_WINDOW）

@@ -27,7 +27,8 @@ export default function ExtensionSettings({ onSaved, onInvokeSession, taskId }: 
   const [experts, setExperts] = useState<ExpertInfo[]>([])
   const [expertForm, setExpertForm] = useState({ ...EMPTY_EXPERT_FORM })
   const [showExpertForm, setShowExpertForm] = useState(false)
-  const [mcpForm, setMcpForm] = useState({ id: '', transport: 'stdio', command: '', args: '', url: '' })
+  const [mcpForm, setMcpForm] = useState({ id: '', transport: 'stdio', command: '', args: '', env: '', url: '' })
+  const [mcpImportJson, setMcpImportJson] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const zipInputRef = useRef<HTMLInputElement>(null)
@@ -219,6 +220,18 @@ export default function ExtensionSettings({ onSaved, onInvokeSession, taskId }: 
     } catch (err) { setError((err as Error).message) }
   }
 
+  const parseEnvText = (text: string): Record<string, string> => {
+    const env: Record<string, string> = {}
+    for (const line of text.split(/\r?\n/)) {
+      const t = line.trim()
+      if (!t || !t.includes('=')) continue
+      const k = t.slice(0, t.indexOf('=')).trim()
+      const v = t.slice(t.indexOf('=') + 1).trim()
+      if (k) env[k] = v
+    }
+    return env
+  }
+
   const saveMcp = async () => {
     const f = mcpForm
     if (!f.id.trim()) { setError('MCP 服务需要填写 ID'); return }
@@ -231,13 +244,49 @@ export default function ExtensionSettings({ onSaved, onInvokeSession, taskId }: 
       else {
         payload.command = f.command.trim()
         payload.args = f.args.split(/\s+/).filter(Boolean)
+        const env = parseEnvText(f.env)
+        if (Object.keys(env).length) payload.env = env
       }
       const m = await api.saveMcpServer(payload)
       setMcp(m)
-      setMcpForm({ id: '', transport: 'stdio', command: '', args: '', url: '' })
+      setMcpForm({ id: '', transport: 'stdio', command: '', args: '', env: '', url: '' })
       onSaved('MCP 服务已保存并连接')
     } catch (err) { setError((err as Error).message) }
     finally { setBusy(false) }
+  }
+
+  const importMcpJson = async () => {
+    let obj: unknown
+    try { obj = JSON.parse(mcpImportJson) }
+    catch { setError('JSON 解析失败，请检查格式'); return }
+    if (!obj || typeof obj !== 'object') { setError('配置内容不是有效的 JSON 对象'); return }
+    const o = obj as Record<string, unknown>
+    // 标准 mcpServers 包装格式：{"mcpServers": {...}}，直接交引擎批量导入
+    if (o.mcpServers && typeof o.mcpServers === 'object') {
+      setBusy(true)
+      try {
+        const m = await api.saveMcpServer(o as unknown as Parameters<typeof api.saveMcpServer>[0])
+        setMcp(m)
+        setMcpImportJson('')
+        onSaved(`已导入 ${Object.keys(o.mcpServers as object).length} 个 MCP 服务`)
+      } catch (err) { setError((err as Error).message) }
+      finally { setBusy(false) }
+      return
+    }
+    // 扁平单服务格式：{id, command/args/env} 或 {id, url}
+    const flat = o as { id?: unknown; command?: unknown; url?: unknown }
+    if (typeof flat.id === 'string' && flat.id.trim() && (flat.command || flat.url)) {
+      setBusy(true)
+      try {
+        const m = await api.saveMcpServer(flat as unknown as Parameters<typeof api.saveMcpServer>[0])
+        setMcp(m)
+        setMcpImportJson('')
+        onSaved(`MCP 服务「${flat.id}」已导入并连接`)
+      } catch (err) { setError((err as Error).message) }
+      finally { setBusy(false) }
+      return
+    }
+    setError('无法识别的格式：需要 {"mcpServers": {...}} 包装格式，或含 id/command/url 的扁平格式')
   }
 
   const removeMcp = async (id: string) => {
@@ -447,10 +496,24 @@ export default function ExtensionSettings({ onSaved, onInvokeSession, taskId }: 
                   onChange={(e) => setMcpForm({ ...mcpForm, command: e.target.value })} placeholder="npx 或 python" /></div>
                 <div className="field wide"><label>参数（空格分隔）</label><input value={mcpForm.args}
                   onChange={(e) => setMcpForm({ ...mcpForm, args: e.target.value })} placeholder="-y @modelcontextprotocol/server-filesystem D:\\" /></div>
+                <div className="field wide"><label>环境变量（每行 KEY=VALUE，可选）</label><input value={mcpForm.env}
+                  onChange={(e) => setMcpForm({ ...mcpForm, env: e.target.value })} placeholder={'PYTHONPATH=D:/code/PKH'} /></div>
               </>
             )}
           </div>
           <button className="btn primary" onClick={() => void saveMcp()} disabled={busy}>添加并连接</button>
+
+          <div className="field wide" style={{ marginTop: 10 }}>
+            <label>粘贴配置 JSON 导入（兼容标准 mcpServers 格式，含环境变量）</label>
+            <textarea
+              value={mcpImportJson}
+              onChange={(e) => setMcpImportJson(e.target.value)}
+              placeholder={'{\n  "mcpServers": {\n    "pkh": {\n      "command": "python",\n      "args": ["-m", "pkg.mcp_server"],\n      "env": { "PYTHONPATH": "D:/code/PKH" }\n    }\n  }\n}'}
+              rows={6}
+              style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
+            />
+          </div>
+          <button className="btn" onClick={() => void importMcpJson()} disabled={busy || !mcpImportJson.trim()}>解析并导入 JSON</button>
         </div>
         {mcp && <div className="set-count">已注册 MCP 工具：{mcp.total_tools} 个</div>}
       </section>

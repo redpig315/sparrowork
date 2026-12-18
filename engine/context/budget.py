@@ -7,7 +7,7 @@
 
 本模块为纯逻辑，不依赖 FastAPI / 网络，可独立单元测试。
 
-@author SparrowWork Contributors
+@author xiuca
 """
 from __future__ import annotations
 
