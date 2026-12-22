@@ -44,11 +44,12 @@ function DiffView({ d }: { d: ArtifactDiff }) {
   )
 }
 
-export default function SidePanel({ taskId, tab, onTab, onClose, diffs, terminal, previewPath, onPreview }: {
+export default function SidePanel({ taskId, tab, onTab, onClose, onWidth, diffs, terminal, previewPath, onPreview }: {
   taskId: string
   tab: PanelTab
   onTab: (t: PanelTab) => void
   onClose: () => void
+  onWidth: (w: number) => void
   diffs: ArtifactDiff[]
   terminal: TerminalEntry[]
   previewPath: string | null
@@ -95,25 +96,31 @@ export default function SidePanel({ taskId, tab, onTab, onClose, diffs, terminal
     }).catch((e) => setPreviewErr((e as Error).message))
   }, [tab, previewPath])
 
-  // 拖拽宽度（320–560）
+  // 拖拽宽度（320–560）：拖动期间只改本元素变量，松手后上报并持久化，
+  // 这样窄窗口下的 media query（min(var(--panel-w), 46vw)）仍然生效。
   const onDragStart = (e: React.MouseEvent) => {
-    const w = bodyRef.current?.offsetWidth || 400
-    dragRef.current = { startX: e.clientX, startW: w }
+    const startW = bodyRef.current?.offsetWidth || 400
+    dragRef.current = { startX: e.clientX, startW }
+    let last = startW
     const move = (ev: MouseEvent) => {
       if (!dragRef.current) return
-      const w2 = Math.min(560, Math.max(320, dragRef.current.startW - (ev.clientX - dragRef.current.startX)))
-      document.documentElement.style.setProperty('--panel-w', `${w2}px`)
+      last = Math.min(560, Math.max(320, dragRef.current.startW - (ev.clientX - dragRef.current.startX)))
+      bodyRef.current?.style.setProperty('--panel-w', `${last}px`)
     }
     const up = () => {
       dragRef.current = null
       window.removeEventListener('mousemove', move)
       window.removeEventListener('mouseup', up)
+      bodyRef.current?.style.removeProperty('--panel-w')
+      onWidth(last)
     }
     window.addEventListener('mousemove', move)
     window.addEventListener('mouseup', up)
   }
 
   const crumbs = dir ? dir.split(/[\\/]/).filter(Boolean) : []
+  // 分隔符跟随真实路径风格：Windows 用反斜杠，其它平台用斜杠
+  const sep = dir.includes('\\') ? '\\' : '/'
 
   return (
     <aside className="side-panel" ref={bodyRef} data-tab={tab}>
@@ -136,7 +143,7 @@ export default function SidePanel({ taskId, tab, onTab, onClose, diffs, terminal
           <>
             <div className="file-crumbs" title={dir}>
               {crumbs.map((c, i) => (
-                <span key={i} className="crumb" onClick={() => void loadDir(crumbs.slice(0, i + 1).join('\\'))}>{c}</span>
+                <span key={i} className="crumb" onClick={() => void loadDir(crumbs.slice(0, i + 1).join(sep))}>{c}</span>
               ))}
             </div>
             {loadErr && <div className="panel-note">{loadErr}</div>}

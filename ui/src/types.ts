@@ -99,7 +99,8 @@ export interface ToolCall {
   cwd?: string
   shell?: string
   timeout?: number
-  output?: string[]        // 逐行输出，实时反映执行过程
+  output?: string[]
+  output_total?: number   // 累计输出行数（含被 400 行缓冲丢弃的部分）        // 逐行输出，实时反映执行过程
   meta?: Record<string, unknown>
   duration_ms?: number
   expanded?: boolean
@@ -175,6 +176,7 @@ export interface ChatMsg {
   attachments?: Attachment[]
   streaming?: boolean
   error?: boolean
+  stopped?: boolean       // 用户主动停止生成（中性状态，不按错误渲染）
   copied?: boolean
   run_id?: string          // 本轮 run（轨迹反查用）
   mentions?: string[]      // B3 @ 引用（工作区文件 / 任务记忆）
@@ -316,6 +318,46 @@ export interface PlanView {
   status: string; decision: string; feedback: string
   created_at: string; updated_at: string
   human_readable?: string  // R10：后端拼好的完整计划文本，前端直接渲染审批卡
+  workflow_id?: string     // R18：来源工作流模板（空串表示自由规划）
+}
+
+// R17 交互卡：模型主动提问，等用户答复
+export interface InteractionRequest {
+  request_id: string
+  call_id?: string
+  question: string
+  options: string[]
+  allow_input: boolean
+  context?: string
+}
+
+// R19 用户画像
+export interface UserProfileData {
+  identity: Record<string, string>
+  persona: Record<string, string>
+  roles: Array<{ role: string; confidence?: number; evidence?: string[]; updated?: string }>
+  preferences: Array<{ key: string; value: string; source?: string; count?: number }>
+  forbidden: string[]
+  auto_distill: boolean
+  manual_fields: string[]
+}
+
+export interface UserProfileResponse {
+  profile: UserProfileData
+  prompt: string
+}
+
+// R18 工作流模板
+export interface WorkflowTemplate {
+  id: string
+  name: string
+  description: string
+  trigger_keywords: string[]
+  steps_hint: Array<{ title: string; action: string; tools: string[] }>
+  tools_whitelist: string[]
+  risk: string
+  builtin: boolean
+  enabled: boolean
 }
 
 /* ---------- 账本 / 自检 / 沙箱 / OCR / 子代理 ---------- */
@@ -355,14 +397,14 @@ export interface BudgetResponse {
   breakdown: BudgetBreakdown
 }
 
-/* ---------- 个人设置中心 ---------- */
+/* ---------- 设置中心 ---------- */
 export interface UIPreferences {
   theme: 'light' | 'dark' | 'sepia'
   accent: 'blue' | 'purple' | 'green' | 'orange'
   font_scale: number
   density: 'compact' | 'comfortable' | 'spacious'
   sidebar_width: number
-  inspector_width: number
+  panel_width: number
   send_with: 'enter' | 'ctrl_enter'
   show_budget: boolean
 }

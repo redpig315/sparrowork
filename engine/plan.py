@@ -16,8 +16,9 @@ R10 加固（对照审查意见）：
 - P0 工具白名单：模型声明的 tools 必须经白名单过滤；空列表降级为只读工具集，
   绝不再传 None 导致 AgentLoop 开放全部工具。
 - P0 步骤级持久化：每步结束立即写 SQLite，跨重启可断点续跑，已完成的步骤跳过。
-- P0 并发执行锁：execute() 用 SQLite 原子状态转移（approved/building → building），
-  防止两个请求同时跑同一个计划。
+- P0 并发执行锁：execute() 用进程内 asyncio.Lock 独占，并用 SQLite 原子状态转移
+  （只允许 approved → building）判定，防止两个请求同时跑同一个计划；building 只
+  允许同一执行令牌重入。
 - P0 取消信号共享：不再 fork RunContext，直接透传同一个 ctx，外层取消能终止每步。
 - P1 严格校验：steps < 2 / action 空 / risk 非法 / 工具非法 一律判为规划失败，
   抛 PlanningFailedError，不再用模板伪装成有效计划。
@@ -51,7 +52,7 @@ GENERATE_SYSTEM = (
     "只输出一个 JSON 对象，不要输出解释文字，不要包裹 Markdown 代码块以外的内容。"
     "JSON 结构："
     '{"goal":"...","steps":[{"id":1,"title":"简短标题","action":"具体要做什么（一句话指令，写明对象文件/函数/产出）",'
-    '"tools":["read|glob|grep|list_dir|bash|write|edit|doc_search"],"risk":"low|medium|high"}],'
+    '"tools":["read|glob|grep|list_dir|bash|write|edit|doc_search|ask_user"],"risk":"low|medium|high"}],'
     '"risks":["风险点"],"files":["可能涉及的文件或目录"]}'
     "要求：步骤 2~6 步；action 是可直接交给执行 Agent 的指令；"
     "只读探索类步骤只用低风险工具；写操作单独成步并标 high；"
@@ -63,7 +64,7 @@ GENERATE_SYSTEM = (
 # 否则直接丢弃。空列表降级为只读工具集，绝不再让 AgentLoop 走"不限制"分支。
 ALLOWED_TOOLS: frozenset[str] = frozenset({
     "system_info", "list_dir", "read", "glob", "grep",
-    "bash", "write", "edit", "doc_search",
+    "bash", "write", "edit", "doc_search", "ask_user",
 })
 READONLY_TOOLS: tuple[str, ...] = ("list_dir", "read", "grep", "system_info")
 VALID_RISKS: frozenset[str] = frozenset({"low", "medium", "high"})
@@ -101,14 +102,17 @@ def _extract_json(text: str) -> dict:
         return {}
 
 
-def _filter_tools(raw_tools: Any) -> list[str]:
-    """白名单过滤：只保留 ALLOWED_TOOLS 内的工具；空列表降级为只读工具集。
+def _filter_tools(raw_tools: Any, whitelist: set[str] | None = None) -> list[str]:
+    """白名单过滤：只保留 ALLOWED_TOOLS（及模板 whitelist）内的工具；空列表降级为只读集。
 
     关键防御：绝不再返回 [] 或 None——AgentLoop 会把这两种情况解释为"开放全部工具"。
+    R18：模板 tools_whitelist 作为强约束叠加在系统白名单之上。
     """
+    allowed = ALLOWED_TOOLS if whitelist is None else (ALLOWED_TOOLS & whitelist)
+    readonly = [t for t in READONLY_TOOLS if t in allowed] or list(READONLY_TOOLS)
     if not isinstance(raw_tools, list):
-        return list(READONLY_TOOLS)
-    cleaned = [t for t in raw_tools if isinstance(t, str) and t in ALLOWED_TOOLS]
+        return readonly
+    cleaned = [t for t in raw_tools if isinstance(t, str) and t in allowed]
     # 去重保序
     seen: set[str] = set()
     out: list[str] = []
@@ -116,10 +120,12 @@ def _filter_tools(raw_tools: Any) -> list[str]:
         if t not in seen:
             seen.add(t)
             out.append(t)
-    return out or list(READONLY_TOOLS)
+    return out or readonly
 
 
-def _normalize_plan(goal: str, raw: dict, explore: str, *, strict: bool = True) -> dict:
+def _normalize_plan(goal: str, raw: dict, explore: str, *, strict: bool = True,
+                    tool_whitelist: set[str] | None = None,
+                    workflow_id: str = "") -> dict:
     """规范化计划 JSON。strict=True 时执行严格校验，失败抛 PlanningFailedError。"""
     steps: list[dict] = []
     for i, st in enumerate(raw.get("steps") or [], 1):
@@ -135,7 +141,7 @@ def _normalize_plan(goal: str, raw: dict, explore: str, *, strict: bool = True) 
             "id": i,
             "title": str(st.get("title") or f"步骤 {i}")[:60],
             "action": action[:400],
-            "tools": _filter_tools(st.get("tools")),
+            "tools": _filter_tools(st.get("tools"), tool_whitelist),
             "risk": risk,
             "status": "pending",
         })
@@ -152,6 +158,7 @@ def _normalize_plan(goal: str, raw: dict, explore: str, *, strict: bool = True) 
         "risks": [str(x)[:160] for x in (raw.get("risks") or [])][:8],
         "files": [str(x)[:160] for x in (raw.get("files") or [])][:12],
         "explore": explore[:2000],
+        "workflow_id": workflow_id,
     }
 
 
@@ -186,14 +193,49 @@ class PlanManager:
     # 允许审批的状态：cancelled / failed 不允许直接 approve，必须 regenerate
     APPROVABLE_STATUSES = ("awaiting_approval",)
 
+    def __init__(self) -> None:
+        # 进程内执行闸门：同一 plan 同时只允许一个 execute 持有。
+        self._build_locks: dict[str, asyncio.Lock] = {}
+        # plan_id -> 当前执行令牌；building 状态只允许同一令牌重入（进程内续跑）。
+        self._build_tokens: dict[str, str] = {}
+
+    def _build_lock(self, plan_id: str) -> asyncio.Lock:
+        lock = self._build_locks.get(plan_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._build_locks[plan_id] = lock
+        return lock
+
     async def create(self, goal: str, session_id: str, task_id: str, adapter: Any,
-                     feedback: str = "", existing_id: str = "") -> dict:
+                     feedback: str = "", existing_id: str = "",
+                     workflow: dict | None = None) -> dict:
         if not goal.strip():
             raise ValueError("计划目标不能为空")
         # 只读探索含同步子进程调用，放线程池执行，避免阻塞事件循环
         explore = await asyncio.to_thread(_readonly_explore)
+        # R18 模板强约束：把 steps_hint 作为骨架喂给规划模型，模板步骤是骨架，
+        # 模型按实际内容填 action 细节；tools_whitelist 叠加到工具白名单。
+        wf_block = ""
+        tool_whitelist: set[str] | None = None
+        workflow_id = ""
+        if workflow:
+            workflow_id = str(workflow.get("id") or "")
+            hints = workflow.get("steps_hint") or []
+            if hints:
+                lines = []
+                for i, h in enumerate(hints, 1):
+                    lines.append(f"  {i}. {h.get('title', '')} — {h.get('action', '')}"
+                                 + (f"（工具：{'/'.join(h.get('tools') or [])}）" if h.get("tools") else ""))
+                wf_block = (
+                    "\n【工作流模板骨架（必须遵循，可补充细节但不要增删步骤数量）】"
+                    f"\n模板：{workflow.get('name', '')}\n" + "\n".join(lines) + "\n"
+                )
+            wl = workflow.get("tools_whitelist") or []
+            if wl:
+                tool_whitelist = {str(t) for t in wl}
         prompt = (
             f"用户目标：{goal}\n\n只读探索结果：\n---\n{explore}\n---\n"
+            + wf_block
             + (f"\n上一轮计划的审查反馈（务必据此修改）：{feedback}\n" if feedback else "")
             + "\n请输出计划 JSON。"
         )
@@ -212,7 +254,18 @@ class PlanManager:
 
         # 严格校验：模型调用失败 / 输出空 / 步骤不足 2 / action 空 → 直接抛 PlanningFailedError
         # 不再降级为模板计划——那等于骗用户审批一个不是真计划的东西。
-        plan = _normalize_plan(goal, _extract_json(raw_text), explore, strict=True)
+        raw_plan = _extract_json(raw_text)
+        # R18：模板骨架兜底。小模型有时只回 1 步或空——有模板时用模板步骤补齐骨架，
+        # 但 action 仍要求来自模型（否则说明模型没真的基于模板细化，交给模型细节）。
+        if workflow and tool_whitelist is not None and len(raw_plan.get("steps") or []) < 2:
+            raw_plan = dict(raw_plan)
+            raw_plan["steps"] = [
+                {"title": h.get("title", ""), "action": h.get("action", ""),
+                 "tools": h.get("tools") or [], "risk": workflow.get("risk", "medium")}
+                for h in (workflow.get("steps_hint") or [])
+            ]
+        plan = _normalize_plan(goal, raw_plan, explore, strict=True,
+                               tool_whitelist=tool_whitelist, workflow_id=workflow_id)
         if model_error:
             # 模型调用失败时 _extract_json 拿到空 dict，已经被 strict=True 拦住了；
             # 这里兜底再抛一次，错误信息更直接。
@@ -237,6 +290,8 @@ class PlanManager:
             "goal": d["goal"], "content": d["content"], "plan": plan,
             "status": d["status"], "decision": d["decision"], "feedback": d["feedback"],
             "created_at": d["created_at"], "updated_at": d["updated_at"],
+            # R18：来源工作流模板（空串表示自由规划）
+            "workflow_id": str(plan.get("workflow_id") or ""),
             # human_readable：前端直接渲染用的完整计划快照（目标/步骤/风险/涉及文件），
             # 避免前端再从 plan.steps 里自己拼。审批卡弹出来时一眼能看清模型在干啥。
             "human_readable": _plan_text(plan) if plan.get("steps") else str(d["content"] or ""),
@@ -277,36 +332,56 @@ class PlanManager:
         return created
 
     async def execute(self, plan_id: str, loop: Any, adapter: Any,
-                      run_context: RunContext | None = None) -> AsyncIterator[dict]:
+                      run_context: RunContext | None = None,
+                      build_token: str | None = None) -> AsyncIterator[dict]:
         """Build 阶段：逐步执行已批准计划，产出 SSE 事件 dict。
 
         P0 加固：
-        - 并发执行锁：原子转移 approved/building → building，失败抛 ValueError。
+        - 并发执行锁：进程内 asyncio.Lock 独占 + 数据库只允许 approved → building 的单次
+          状态转移，同一计划的第二个执行请求直接拒绝；building 状态只允许同一执行令牌
+          重入（进程内续跑），跨进程残留的 building 必须走 regenerate 重新审批。
         - 步骤级持久化：每步结束立即写 SQLite，支持断点续跑。
         - 取消信号共享：不再 fork RunContext，外层取消能直接终止每步。
         - 成功判定：除 error 事件外，还要求至少有 token 或 tool_end 事件。
         """
         v = self.view(plan_id)
-        # P0 并发执行锁：原子状态转移。两个请求同时进来，只有一个能从 approved/building
-        # 转到 building；第二个拿到 False，直接拒绝。
-        if not db.try_transition_plan_status(plan_id, ("approved", "building"), "building"):
-            raise ValueError(
-                f"计划状态为 {v['status']}，无法开始执行；需先批准或等待当前执行结束"
-            )
-
-        plan = v["plan"]
-        steps = plan.get("steps") or []
-        total = len(steps)
-        yield {"event": "plan_start", "plan_id": plan_id, "total": total,
-               "text": f"开始执行已批准计划（{total} 步）"}
-
-        all_summaries: list[str] = []
-        final_status = "done"
-        # 跨步骤上下文（P1）：已完成步骤的摘要注入下一步 system，形成任务链
-        completed_summaries: list[str] = []
-        cancelled = False
-
+        # 并发闸门①：进程内独占。第二个请求立即失败，而不是排队后再重复执行一遍。
+        lock = self._build_lock(plan_id)
+        if lock.locked():
+            raise ValueError("该计划正在执行中，请等待当前执行结束后再试")
+        await lock.acquire()
+        token = build_token or uuid.uuid4().hex
+        plan: dict = v["plan"] if isinstance(v.get("plan"), dict) else {}
+        # 只有真正完成状态转移（owned）后收尾才写库，避免把审批态误写成 failed。
+        owned = False
+        final_status = "failed"
+        # 锁与令牌一律在 finally 释放：正常结束、异常、生成器被提前 close 都不会泄漏。
         try:
+            # 并发闸门②：数据库只允许 approved → building 成功一次。
+            # sqlite 对「值未变化」的 UPDATE 同样返回 rowcount=1，因此 building 绝不能
+            # 出现在可转移集合里，否则并发与重入都会被放行。
+            if not db.try_transition_plan_status(plan_id, ("approved",), "building"):
+                current = self.view(plan_id).get("status")
+                reentry = (build_token is not None and current == "building"
+                           and self._build_tokens.get(plan_id) == build_token)
+                if not reentry:
+                    raise ValueError(
+                        f"计划状态为 {current}，无法开始执行；只有已批准（approved）的计划"
+                        "可以执行，卡在 building 的计划请重新规划并审批"
+                    )
+            self._build_tokens[plan_id] = token
+            owned = True
+
+            steps = plan.get("steps") or []
+            total = len(steps)
+            all_summaries: list[str] = []
+            # 跨步骤上下文（P1）：已完成步骤的摘要注入下一步 system，形成任务链
+            completed_summaries: list[str] = []
+            cancelled = False
+
+            yield {"event": "plan_start", "plan_id": plan_id, "total": total,
+                   "text": f"开始执行已批准计划（{total} 步）"}
+
             for idx, step in enumerate(steps, 1):
                 # P0 断点恢复：已经 done 的步骤直接跳过，不重复执行
                 if step.get("status") == "done":
@@ -413,13 +488,22 @@ class PlanManager:
                         yield {"event": "notice",
                                "text": "某一步执行失败，计划已中止，可重新审批后重试"}
                     break
+            else:
+                # 全部步骤正常走完才算 done；中途 break / 异常 / 生成器被关闭都按 failed 收尾
+                final_status = "done"
         finally:
             # P0 取消兜底：无论正常退出还是异常，最后都把状态写回 DB。
             # 避免生成器被中途 close 时 plan 永远卡在 building。
-            try:
-                db.update_plan(plan_id, status=final_status, plan_json=plan)
-            except Exception:
-                pass  # 状态收尾不能影响连接清理
+            if owned:
+                try:
+                    db.update_plan(plan_id, status=final_status, plan_json=plan)
+                except Exception:
+                    pass  # 状态收尾不能影响连接清理
+            # 释放执行闸门：令牌清理 + 进程内锁释放（finally 覆盖所有退出路径）
+            if self._build_tokens.get(plan_id) == token:
+                self._build_tokens.pop(plan_id, None)
+            lock.release()
+            self._build_locks.pop(plan_id, None)
 
         yield {"event": "plan_done", "plan_id": plan_id, "status": final_status,
                "text": {"done": "计划执行完成", "cancelled": "计划执行已取消"}.get(final_status, "计划执行失败"),

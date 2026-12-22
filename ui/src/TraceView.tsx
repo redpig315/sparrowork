@@ -112,7 +112,11 @@ function EventBadge({ event }: { event: string }) {
 function BlockView({ b, open, onToggle }: { b: Block; open: boolean; onToggle: () => void }) {
   return (
     <div className={`trace-block ${b.match ? 'hit' : ''} ${b.kind}`}>
-      <div className="trace-block-head" onClick={onToggle}>
+      <div className="trace-block-head" role="button" tabIndex={0} aria-expanded={open}
+        onClick={onToggle}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle() }
+        }}>
         {b.kind === 'reply' ? <span className="trace-badge reply">回复</span> : <EventBadge event={b.events[0].event} />}
         <span className="trace-block-title">{b.title || '(空)'}</span>
         <span className="trace-caret">{open ? '▾' : '▸'}</span>
@@ -238,7 +242,11 @@ export default function TraceView({ sid, highlightCall, busy }: {
             : blocks
           return (
             <div key={r.run_id} className={`trace-run ${openRun === r.run_id ? 'open' : ''}`}>
-              <div className="trace-run-head" onClick={() => toggleRun(r.run_id)}>
+              <div className="trace-run-head" role="button" tabIndex={0} aria-expanded={openRun === r.run_id}
+                onClick={() => toggleRun(r.run_id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleRun(r.run_id) }
+                }}>
                 <span className="trace-run-no">第 {i + 1} 轮</span>
                 <span className="trace-run-time" title={r.started_at}>{r.started_at?.slice(5, 16) || ''}</span>
                 <span className="trace-run-meta">{r.events} 条事件{r.has_call ? ' · 含目标工具' : ''}</span>

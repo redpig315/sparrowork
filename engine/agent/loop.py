@@ -82,8 +82,10 @@ class AgentLoop:
         max_steps: int = 0,  # 0 = 不限制步数（默认）；>0 为上限，到达后停止
         permission_check: Callable[[str, str, dict, dict], dict] | None = None,
         permission_wait: Callable[[str, float, str], Awaitable[str]] | None = None,
-        permission_register: Callable[[str, str], None] | None = None,
+        permission_register: Callable[[str, str, dict], None] | None = None,
         confirm_timeout: float = 180,
+        interaction_wait: Callable[[str, dict], Awaitable[dict]] | None = None,
+        interaction_register: Callable[[str, dict], None] | None = None,
     ):
         self.adapter = adapter
         self.guard = guard
@@ -95,6 +97,9 @@ class AgentLoop:
         self.permission_wait = permission_wait
         self.permission_register = permission_register
         self.confirm_timeout = confirm_timeout
+        # R17 交互卡：ask_user 的挂起-回传通道（不设超时）
+        self.interaction_wait = interaction_wait
+        self.interaction_register = interaction_register
         self._repeat_counter: dict[str, int] = {}
         self._skill_prompt: str = ""
         self._mcp_tools: dict[str, Callable] = {}  # MCP 工具名 -> 调用实现
@@ -332,6 +337,74 @@ class AgentLoop:
                 risk = tool_risk(name)
                 if name in active_mcp_tools and risk == "unknown":
                     risk = "medium"
+
+                # ---- R17 交互卡：ask_user 需要 await 用户答复，不走 execute_tool ----
+                if name == "ask_user":
+                    question = str(args.get("question") or "").strip()
+                    raw_opts = args.get("options")
+                    options = [str(o)[:200] for o in raw_opts][:8] if isinstance(raw_opts, list) else []
+                    allow_input = bool(args.get("allow_input", True))
+                    context_txt = str(args.get("context") or "")
+
+                    def _ask_end(content: str, ok: bool, code: str = "") -> AgentEvent:
+                        return AgentEvent("tool_end", {
+                            "name": name, "call_id": call_id,
+                            "status": "done" if ok else "cancelled",
+                            "content": content, "ok": ok, "code": code, "meta": {},
+                            "duration_ms": 0, "command": display["command"],
+                            "title": display["title"], "risk": "low",
+                        })
+
+                    if not question:
+                        out_obj = ToolResult("ask_user 缺少 question 参数", ok=False,
+                                             code="invalid_arguments")
+                        messages.append(ChatMessage(role="tool", content=out_obj.content,
+                                                    tool_call_id=call_id, name=name))
+                        yield _ask_end(out_obj.content, False, out_obj.code)
+                        continue
+                    if not self.interaction_wait:
+                        out_obj = ToolResult(
+                            "当前运行环境没有交互通道，无法向用户提问；请直接给出方案或按最合理的默认值继续。",
+                            ok=False, code="interaction_unavailable")
+                        messages.append(ChatMessage(role="tool", content=out_obj.content,
+                                                    tool_call_id=call_id, name=name))
+                        yield _ask_end(out_obj.content, False, out_obj.code)
+                        continue
+
+                    rid = uuid.uuid4().hex[:12]
+                    payload = {
+                        "request_id": rid, "call_id": call_id, "tool": "ask_user",
+                        "question": question, "options": options,
+                        "allow_input": allow_input, "context": context_txt[:2000],
+                    }
+                    if self.interaction_register:
+                        self.interaction_register(rid, payload)
+                    ctx.permission_ids.add(rid)
+                    yield AgentEvent("tool_start", {
+                        "name": name, "call_id": call_id, "args": args, "risk": "low",
+                        "command": display["command"], "title": display["title"],
+                        "detail": display["detail"], "danger": False,
+                        "cwd": env_info["workspace"], "shell": env_info["shell"],
+                        "status": "running",
+                    })
+                    yield AgentEvent("interaction_request", payload)
+                    try:
+                        reply = await await_cancellable(self.interaction_wait(rid, payload), ctx)
+                    except asyncio.CancelledError:
+                        if ctx.is_cancelled:
+                            yield AgentEvent("error", {"text": "生成已取消", "code": "run_cancelled"})
+                            return
+                        raise
+                    finally:
+                        ctx.permission_ids.discard(rid)
+                    reply = reply if isinstance(reply, dict) else {"cancelled": True}
+                    content = json.dumps(reply, ensure_ascii=False)
+                    ok = not reply.get("cancelled", False)
+                    messages.append(ChatMessage(role="tool", content=content,
+                                                tool_call_id=call_id, name=name))
+                    yield _ask_end(content, ok, "" if ok else "user_cancelled")
+                    ctx.note_action(key, ok)
+                    continue
 
                 if not argument_error:
                     mcp_schema = active_mcp_schemas.get(name) or {}

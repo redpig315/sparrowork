@@ -650,6 +650,61 @@ class RestrictedChild:
             pass
 
 
+def resume_suspended_process(pid: int) -> bool:
+    """恢复以 CREATE_SUSPENDED 启动的进程（恢复其主线程）。
+
+    「先挂 Job 再放行」的关键步骤：调用方先用 CREATE_SUSPENDED 启动子进程，
+    挂入 Job Object 成功后才调用本函数放行；挂接失败则直接 kill，进程从未运行。
+    """
+    if not IS_WINDOWS:
+        return False
+    TH32CS_SNAPTHREAD = 0x4
+    THREAD_SUSPEND_RESUME = 0x0002
+
+    class _THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD), ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", ctypes.c_long), ("tpDeltaPri", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    _k32.Thread32First.restype = wintypes.BOOL
+    _k32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    _k32.Thread32Next.restype = wintypes.BOOL
+    try:
+        _k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        _k32.OpenThread.restype = wintypes.HANDLE
+    except AttributeError:  # 旧系统缺少 OpenThread
+        return False
+
+    snap = _k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return False
+    try:
+        entry = _THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(entry)
+        if not _k32.Thread32First(snap, ctypes.byref(entry)):
+            return False
+        while True:
+            if entry.th32OwnerProcessID == pid:
+                h_thread = _k32.OpenThread(THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                if not h_thread:
+                    return False
+                try:
+                    res = _k32.ResumeThread(h_thread)
+                    return res != 0xFFFFFFFF  # DWORD(-1) 表示失败
+                finally:
+                    _k32.CloseHandle(h_thread)
+            if not _k32.Thread32Next(snap, ctypes.byref(entry)):
+                return False
+    finally:
+        _k32.CloseHandle(snap)
+
+
 def try_spawn_restricted(cmd: list[str], cwd: str) -> tuple["RestrictedChild | None", str]:
     """按配置尝试受限令牌启动（CREATE_SUSPENDED，未 resume）。
 

@@ -3,7 +3,7 @@ import type { ClipboardEvent, CSSProperties, DragEvent, KeyboardEvent, ReactNode
 import { api, chooseFolder, getAppVersion, getEngineShellStatus, newMsg, openPath, restartEngine, toAttachment } from './api'
 import { DEFAULT_UI } from './AppearanceSettings'
 import Markdown from './Markdown'
-import SettingsCenter from './SettingsCenter'
+import SettingsCenter, { readLastSettingsTab } from './SettingsCenter'
 import AdvancedPanel from './AdvancedPanel'
 import TraceView from './TraceView'
 import SidePanel, { type PanelTab } from './SidePanel'
@@ -11,7 +11,8 @@ import PlanProgress from './PlanProgress'
 import type { SettingsTab } from './SettingsCenter'
 import type {
   ArtifactDiff, Attachment, BudgetResponse, ChatMsg, ConfigResponse, DocInfo, EnvironmentInfo, ModelProfile,
-  PermissionDecision, PersonaInfo, PlanView, ProfilesResponse, Session, SkillInfo, Task, TaskMemory, TerminalEntry, ToolCall, UIPreferences, UsageInfo,
+  PermissionDecision, PersonaInfo, PlanView, ProfilesResponse, RunEventRow, Session, SkillInfo, Task, TaskMemory, TerminalEntry, ToolCall, UIPreferences, UsageInfo,
+  InteractionRequest,
 } from './types'
 import './styles.css'
 
@@ -37,6 +38,7 @@ function Icon({ name, size = 16 }: { name: string; size?: number }) {
     book: <><path d="M4 5a2 2 0 0 1 2-2h13v18H6a2 2 0 0 1-2-2z" /><path d="M8 3v18" /></>,
     cpu: <><rect x="7" y="7" width="10" height="10" rx="2" /><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3" /></>,
     panel: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></>,
+    dots: <><circle cx="5" cy="12" r="1.5" /><circle cx="12" cy="12" r="1.5" /><circle cx="19" cy="12" r="1.5" /></>,
     close: <path d="M6 6l12 12M18 6L6 18" />,
     bolt: <path d="M13 2L4 14h7l-1 8 9-12h-7z" />,
     chevron: <path d="M9 6l6 6-6 6" />,
@@ -75,24 +77,40 @@ const TOOL_ICON: Record<string, string> = {
   system_info: 'cpu', default: 'wrench',
 }
 
-/** 命令执行窗口：展示实际命令、逐行输出、退出码/耗时；待确认时显示决策按钮。 */
+/** 命令执行窗口：折叠态只占一行（工具名 / 命令首行 / 状态 / 耗时），展开后可看命令、输出与退出码。 */
 function ExecCard({ t, onDecide, onToggle, onTrace }: {
   t: ToolCall
   onDecide: (rid: string, d: PermissionDecision) => void
   onToggle: (cid: string) => void
   onTrace?: (cid: string) => void
 }) {
+  const [showAll, setShowAll] = useState(false)
   const stateLabel = {
     confirm: '等待确认', running: '执行中…',
     done: t.ok ? '成功' : '失败', denied: '未执行',
   }[t.status]
   const code = t.meta?.code
-  const lines = t.output?.length ? t.output : ['(等待输出…)']
+  const expanded = t.expanded !== false
+  const all = t.output || []
+  const LIMIT = 20
+  const shown = showAll ? all : all.slice(-LIMIT)
+  const folded = all.length - shown.length
+  // 后端只保留最近 400 行：把被丢弃的行数写清楚，避免误判「输出只有这么点」
+  const dropped = Math.max(0, (t.output_total || 0) - all.length)
+  const firstCmd = (t.command || '').split('\n')[0]
+  const lines = shown.length
+    ? shown
+    : [t.status === 'running' ? '（等待输出…）' : t.status === 'confirm' ? '（确认后执行）' : '（无输出）']
   return (
-    <div className={`exec-card ${t.status} ${t.danger ? 'danger' : ''} ${t.expanded !== false ? 'expanded' : ''}`}>
-      <div className="exec-head" onClick={() => onToggle(t.call_id || '')}>
+    <div className={`exec-card ${t.status} ${t.danger ? 'danger' : ''} ${expanded ? 'expanded' : ''}`}>
+      <div className="exec-head" role="button" tabIndex={0} aria-expanded={expanded}
+        onClick={() => onToggle(t.call_id || '')}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle(t.call_id || '') }
+        }}>
         <span className="tool-ico"><Icon name={TOOL_ICON[t.name] || TOOL_ICON.default} size={13} /></span>
         <b>{t.title || t.name}</b>
+        {firstCmd && !expanded && <span className="exec-cmdline" title={t.command}>{firstCmd}</span>}
         <span className="exec-badge">{stateLabel}</span>
         {!!t.duration_ms && t.status === 'done' && <span className="exec-time">{t.duration_ms} ms</span>}
         {/* A-07 轨迹反查：从任一工具卡跳到轨迹视图定位记录 */}
@@ -102,7 +120,7 @@ function ExecCard({ t, onDecide, onToggle, onTrace }: {
         )}
         <span className="exec-caret"><Icon name="chevron" size={12} /></span>
       </div>
-      {t.expanded !== false && (
+      {expanded && (
         <div className="exec-body">
           <div className="exec-cmd"><span className="exec-prompt">&gt;</span><code>{t.command || '(无命令)'}</code></div>
           {(() => {
@@ -116,6 +134,8 @@ function ExecCard({ t, onDecide, onToggle, onTrace }: {
             ) : null
           })()}
           {t.detail && <div className="exec-detail">{t.detail}</div>}
+          {folded > 0 && <div className="exec-note">已折叠前 {folded} 行，默认只显示末尾 {LIMIT} 行</div>}
+          {dropped > 0 && <div className="exec-note danger">已省略前 {dropped} 行（仅保留最近 {all.length} 行）</div>}
           <div className="exec-out">
             {lines.map((ln, i) => <div key={i} className="exec-line">{ln || '\u00a0'}</div>)}
           </div>
@@ -123,8 +143,13 @@ function ExecCard({ t, onDecide, onToggle, onTrace }: {
             {t.cwd && <span>目录 {t.cwd}</span>}
             {t.shell && <span>Shell {t.shell}</span>}
             {code !== undefined && <span>退出码 {String(code)}</span>}
-            {!!t.output?.length && <span>{t.output.length} 行输出</span>}
+            {!!(t.output_total || all.length) && <span>{t.output_total || all.length} 行输出</span>}
             {t.risk && <span>风险 {t.risk}</span>}
+            {all.length > LIMIT && (
+              <button className="exec-more" onClick={(e) => { e.stopPropagation(); setShowAll((v) => !v) }}>
+                {showAll ? '收起输出' : `查看全部 ${all.length} 行`}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -152,11 +177,123 @@ function ExecCard({ t, onDecide, onToggle, onTrace }: {
   )
 }
 
+/** 连续工具调用分组：默认展开成一串单行摘要（每张卡仍可单独展开），可一键整组收起。 */
+function ToolGroup({ tools, onDecide, onToggle, onTrace }: {
+  tools: ToolCall[]
+  onDecide: (rid: string, d: PermissionDecision) => void
+  onToggle: (cid: string) => void
+  onTrace?: (cid: string) => void
+}) {
+  const [open, setOpen] = useState(true)
+  const okCount = tools.filter((t) => t.status === 'done' && t.ok).length
+  const failCount = tools.filter((t) => t.status === 'done' && !t.ok).length
+  const denied = tools.filter((t) => t.status === 'denied').length
+  const running = tools.filter((t) => t.status === 'running').length
+  const pending = tools.filter((t) => t.status === 'confirm').length
+  const totalMs = tools.reduce((s, t) => s + (t.duration_ms || 0), 0)
+  // 有待确认的危险命令时必须露出按钮，不能只留一行摘要
+  const showBody = open || pending > 0
+  const stats = [
+    okCount ? `成功 ${okCount}` : '',
+    failCount ? `失败 ${failCount}` : '',
+    denied ? `未执行 ${denied}` : '',
+    totalMs ? `${totalMs} ms` : '',
+  ].filter(Boolean).join(' · ')
+  return (
+    <div className="tool-group">
+      <div className="tg-head" role="button" tabIndex={0} aria-expanded={showBody}
+        onClick={() => { if (!pending) setOpen((v) => !v) }}
+        onKeyDown={(e) => {
+          if ((e.key === 'Enter' || e.key === ' ') && !pending) { e.preventDefault(); setOpen((v) => !v) }
+        }}>
+        <Icon name="wrench" size={13} />
+        <b>工具调用 {tools.length} 个</b>
+        {stats && <span className="tg-stat">{stats}</span>}
+        {!!running && <span className="tg-badge run">执行中 {running}</span>}
+        {!!pending && <span className="tg-badge warn">待确认 {pending}</span>}
+        <span className={`exec-caret ${showBody ? 'open' : ''}`}><Icon name="chevron" size={12} /></span>
+      </div>
+      {showBody && (
+        <div className="tg-body">
+          {tools.map((t, i) => (
+            <ExecCard key={t.call_id || i} t={t} onDecide={onDecide} onToggle={onToggle} onTrace={onTrace} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * 历史回放：把一轮 run 的 tool_start / tool_output / tool_end 事件还原成工具卡。
+ * 字段与实时 SSE 一致；permission_request 不在此还原——仍挂起的确认由
+ * restorePendingPermissions 单独恢复，避免历史卡与实时卡重复。
+ */
+function toolsFromEvents(events: RunEventRow[]): ToolCall[] {
+  const tools: ToolCall[] = []
+  const find = (cid: string) => tools.find((t) => t.call_id === cid)
+  for (const ev of events) {
+    const d = (ev.payload || {}) as Record<string, unknown>
+    const cid = String(d.call_id || '')
+    if (ev.event === 'tool_start' && cid) {
+      const patch: ToolCall = {
+        call_id: cid, name: String(d.name || ''), status: 'running',
+        command: String(d.command || ''), title: String(d.title || String(d.name || '')),
+        detail: String(d.detail || ''), danger: Boolean(d.danger), risk: String(d.risk || ''),
+        cwd: String(d.cwd || ''), shell: String(d.shell || ''), args: d.args,
+        output: [], expanded: false,
+      }
+      const cur = find(cid)
+      if (cur) Object.assign(cur, patch)
+      else tools.push(patch)
+    } else if (ev.event === 'tool_output' && cid) {
+      const cur = find(cid)
+      if (!cur) continue
+      cur.output = [...(cur.output || []), clampLine(String(d.text ?? ''))].slice(-400)
+      cur.output_total = (cur.output_total ?? (cur.output?.length || 0)) + 1
+    } else if (ev.event === 'tool_end' && cid) {
+      const lines = String(d.content || '').split('\n').filter((l, i, arr) => !(arr.length === 1 && !l))
+      const patch: Partial<ToolCall> = {
+        status: d.status === 'denied' ? 'denied' : 'done',
+        ok: Boolean(d.ok), meta: (d.meta as Record<string, unknown>) || {},
+        duration_ms: Number(d.duration_ms || 0),
+        title: String(d.title || ''), command: String(d.command || ''),
+      }
+      const cur = find(cid)
+      if (cur) {
+        Object.assign(cur, patch)
+        if (!cur.output?.length) cur.output = lines.slice(0, 80).map((l) => clampLine(l))
+        cur.output_total = Math.max(cur.output_total || 0, lines.length)
+      } else {
+        tools.push({
+          call_id: cid, name: String(d.name || ''), expanded: false, ...patch,
+          output: lines.slice(0, 80).map((l) => clampLine(l)),
+          output_total: lines.length,
+        } as ToolCall)
+      }
+    }
+  }
+  return tools
+}
+
+// 上手示例：前两个要真读/跑代码，需要工作目录；后两个纯文本即可
 const EXAMPLES = [
-  { icon: 'book', title: '总结文档要点', text: '总结这个文档的核心内容和关键结论' },
-  { icon: 'file', title: '查询边界规则', text: '文档里有哪些边界情况和特殊规则？' },
-  { icon: 'cpu', title: '分析代码结构', text: '分析当前工作区里这个类的调用链和主要方法' },
-  { icon: 'bolt', title: '检查推理开关', text: '当前模型是什么？推理模式是否已关闭？' },
+  {
+    icon: 'folder', title: '看仓库结构', needTask: true,
+    text: '先梳理当前工作区的目录结构：说明每个目录负责什么、入口文件在哪，再告诉我该从哪个文件开始读。',
+  },
+  {
+    icon: 'terminal', title: '跑测试修失败用例', needTask: true,
+    text: '在当前工作区跑一遍测试，列出失败用例，定位原因并给出最小修复，改完再跑一次确认。',
+  },
+  {
+    icon: 'code', title: '解释这个报错', needTask: false,
+    text: '解释下面这段报错：指出最可能的原因、涉及哪个模块，以及下一步排查顺序。\n\n```\n（把报错贴在这里）\n```',
+  },
+  {
+    icon: 'file', title: '总结文档要点', needTask: false,
+    text: '总结这个文档的核心内容与关键结论，输出要点清单和需要我确认的遗留问题。',
+  },
 ]
 
 function timeGroup(dateStr: string): string {
@@ -176,6 +313,8 @@ export default function App() {
   const [sessions, setSessions] = useState<Session[]>([])
   const [sid, setSid] = useState('')
   const [messages, setMessages] = useState<ChatMsg[]>([])
+  // 切换会话/任务时的加载态：先出骨架，避免闪一下空欢迎页
+  const [loadingSession, setLoadingSession] = useState(false)
   const [input, setInput] = useState('')
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [profile, setProfile] = useState<ModelProfile | null>(null)
@@ -188,21 +327,30 @@ export default function App() {
   const [profiles, setProfiles] = useState<ProfilesResponse | null>(null)
   const [switchingProfile, setSwitchingProfile] = useState(false)
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  // 顶栏「更多」：运行模式 / 推理等低频参数收进菜单，顶栏只留主操作
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('model')
   const [settingsShowModel, setSettingsShowModel] = useState(true)
   const [ui, setUi] = useState<UIPreferences>(DEFAULT_UI)
   const uiBaseline = useRef<UIPreferences>(DEFAULT_UI)
   const [toast, setToast] = useState('')
+  // 输入区就地错误（上传/解析失败等），比顶栏状态文字更靠近操作点
+  const [composerError, setComposerError] = useState('')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState('连接中…')
   const [search, setSearch] = useState('')
   const [taskModal, setTaskModal] = useState<null | {
     id?: string; title: string; goal: string; workspace: string
     workspace_mode: 'create' | 'existing' | 'inherit'; requirement: string
+    error?: string
   }>(null)
   // R2/R3：任务详情面板（规划 + 记忆）
   const [taskDetail, setTaskDetail] = useState<null | Task>(null)
+  // 应用内确认框（替代 window.confirm：可用键盘、可统一样式、不阻塞主线程）
+  const [askConfirm, setAskConfirm] = useState<null | {
+    title: string; desc?: string; okText?: string; danger?: boolean; resolve: (ok: boolean) => void
+  }>(null)
   const [taskMemories, setTaskMemories] = useState<TaskMemory[]>([])
   const [detailBusy, setDetailBusy] = useState(false)
   const [memInput, setMemInput] = useState('')
@@ -211,8 +359,10 @@ export default function App() {
   const [planGenerating, setPlanGenerating] = useState(false)
   // R4：个人画像（含头像），顶栏显示
   const [persona, setPersona] = useState<PersonaInfo | null>(null)
-  // 文档已迁入设置中心「文档」页签（按任务维度）；docsVersion 用于跨组件刷新文档列表
-  const [docsVersion, setDocsVersion] = useState(0)
+  // 本任务文档弹层（原设置中心「文档」页签合并到这里）：列出 / 加入附件 / 删除
+  const [docPickerOpen, setDocPickerOpen] = useState(false)
+  const [docPickerDocs, setDocPickerDocs] = useState<DocInfo[]>([])
+  const [docPickerLoading, setDocPickerLoading] = useState(false)
   const [dropActive, setDropActive] = useState(false)
   const [uploading, setUploading] = useState(0)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -233,6 +383,8 @@ export default function App() {
   // B2 右侧产物面板：文件/预览/改动/终端；agent 首次写文件自动展开
   const [panelOpen, setPanelOpen] = useState(false)
   const [panelTab, setPanelTab] = useState<PanelTab>('files')
+  // 用户手动收起过产物面板后，agent 写文件不再自动弹出（避免挤窄正在阅读的对话）
+  const panelDismissedRef = useRef(false)
   const [panelPreviewPath, setPanelPreviewPath] = useState<string | null>(null)
   const [diffs, setDiffs] = useState<ArtifactDiff[]>([])
   const [terminal, setTerminal] = useState<TerminalEntry[]>([])
@@ -247,6 +399,13 @@ export default function App() {
   // R10 计划审批卡：后端在首轮对话生成 plan_generated 事件后弹出来，等用户三态审批
   const [planApproval, setPlanApproval] = useState<PlanView | null>(null)
   const [planDecisionBusy, setPlanDecisionBusy] = useState(false)
+  // R17 交互卡：模型 ask_user 时挂起等待用户答复（不设超时）
+  const [interactions, setInteractions] = useState<InteractionRequest[]>([])
+  const [interactionBusy, setInteractionBusy] = useState('')
+  const [interactionInput, setInteractionInput] = useState<Record<string, string>>({})
+  // 审批卡内的「修改意见」输入（替代 window.prompt）
+  const [planFeedbackOpen, setPlanFeedbackOpen] = useState(false)
+  const [planFeedback, setPlanFeedback] = useState('')
   // B5 遥测条展开
   const [teleOpen, setTeleOpen] = useState(false)
 
@@ -256,9 +415,27 @@ export default function App() {
   const callArgsRef = useRef<Record<string, Record<string, unknown>>>({})
   // 当前挂起的危险命令确认请求：中止生成时要一并取消，避免 SSE 流空等到超时
   const pendingRef = useRef<string[]>([])
-  const bottomRef = useRef<HTMLDivElement>(null)
+  const chatScrollRef = useRef<HTMLDivElement>(null)
+  // 只有用户仍停留在底部时才跟随流式输出滚动；上翻阅读历史时不再被拽回
+  const pinnedRef = useRef(true)
   const fileRef = useRef<HTMLInputElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
+  // 会话消息分桶：运行中允许切换会话，后台会话的流式更新写进自己的桶，既不丢也不串到当前界面
+  const bucketsRef = useRef<Record<string, ChatMsg[]>>({})
+  const sidRef = useRef('')
+  // 危险命令请求 → 所属会话（切走会话后决定仍要落到正确的桶里）
+  const ridSidRef = useRef<Record<string, string>>({})
+  const [runningSid, setRunningSid] = useState('')
+  const [waitingSid, setWaitingSid] = useState('')
+
+  /** 切换当前会话：同步 ref，流式回调据此判断是否需要刷新界面 */
+  const applySid = (id: string) => { sidRef.current = id; setSid(id) }
+  /** 所有会话消息写入都走这里：先写对应会话桶，命中当前会话时再刷新界面 */
+  const writeSessionMessages = (id: string, updater: (prev: ChatMsg[]) => ChatMsg[]) => {
+    const next = updater(bucketsRef.current[id] || [])
+    bucketsRef.current[id] = next
+    if (!id || sidRef.current === id) setMessages(next)
+  }
 
   // 启动时取桌面壳版本号（打包环境才有；开发浏览器环境静默为空）
   useEffect(() => { void getAppVersion().then((v) => { if (v) setShellVersion(v) }) }, [])
@@ -303,13 +480,15 @@ export default function App() {
     try {
       const { pending } = await api.pendingPermissions()
       if (!pending?.length) return
-      setMessages((prev) => {
+      const curSid = sidRef.current
+      writeSessionMessages(curSid, (prev) => {
         const seen = new Set(prev.flatMap((m) => (m.tools || []).map((t) => t.request_id || '')))
         const cards: ToolCall[] = []
         for (const p of pending) {
           const rid = String(p.request_id || '')
           if (!rid || seen.has(rid)) continue
           if (!pendingRef.current.includes(rid)) pendingRef.current.push(rid)
+          ridSidRef.current[rid] = curSid
           const d = (p.detail || {}) as Record<string, unknown>
           cards.push({
             call_id: String(d.call_id || rid), name: String(d.name || 'bash'),
@@ -336,6 +515,25 @@ export default function App() {
     if (!engineDead) void restorePendingPermissions()
   }, [engineDead, restorePendingPermissions])
 
+  // R17：页面刷新后重建挂起中的交互卡（ask_user 不设超时，引擎侧仍挂着等答复）
+  const restorePendingInteractions = useCallback(async () => {
+    try {
+      const { pending } = await api.pendingInteractions()
+      if (!pending?.length) return
+      setInteractions((prev) => {
+        const known = new Set(prev.map((x) => x.request_id))
+        const add = pending
+          .map((p) => (p.detail || {}) as InteractionRequest)
+          .filter((d) => d.request_id && !known.has(d.request_id))
+        return add.length ? [...prev, ...add] : prev
+      })
+    } catch { /* 引擎未连接时静默跳过 */ }
+  }, [])
+
+  useEffect(() => {
+    if (!engineDead) void restorePendingInteractions()
+  }, [engineDead, restorePendingInteractions])
+
   // 重启桌面壳引擎：打包环境走 Tauri 命令；开发环境给出手动启动指引
   const restartShellEngine = async () => {
     const st = await getEngineShellStatus()
@@ -347,11 +545,48 @@ export default function App() {
     await restartEngine()
     setTimeout(() => void refresh(), 3000)
   }
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages])
+  // 切换会话 / 切回对话视图时默认回到底部；其余情况只在贴底时跟随（避免把上翻阅读的用户拽回底部）
+  useEffect(() => { pinnedRef.current = true }, [sid, view])
+  useEffect(() => {
+    if (!pinnedRef.current) return
+    const el = chatScrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [messages])
+  const onChatScroll = () => {
+    const el = chatScrollRef.current
+    if (!el) return
+    pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+  }
   useEffect(() => {
     const el = taRef.current
     if (el) { el.style.height = 'auto'; el.style.height = Math.min(160, el.scrollHeight) + 'px' }
   }, [input])
+
+  /** 应用内确认框：await 结果，替代 window.confirm（可键盘操作、样式统一） */
+  const confirmDialog = (opts: { title: string; desc?: string; okText?: string; danger?: boolean }) =>
+    new Promise<boolean>((resolve) => setAskConfirm({ ...opts, resolve }))
+  const settleConfirm = (ok: boolean) => {
+    askConfirm?.resolve(ok)
+    setAskConfirm(null)
+  }
+
+  // 弹层统一 Esc 关闭：从最上层开始逐层关（设置中心自己处理 Esc，不重复介入）
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (askConfirm) { askConfirm.resolve(false); setAskConfirm(null); return }
+      if (permMenuOpen) { setPermMenuOpen(false); return }
+      if (profileMenuOpen) { setProfileMenuOpen(false); return }
+      if (moreMenuOpen) { setMoreMenuOpen(false); return }
+      if (docPickerOpen) { setDocPickerOpen(false); return }
+      if (cmdMenu) { setCmdMenu(null); return }
+      if (taskModal) { setTaskModal(null); return }
+      if (taskDetail) { setTaskDetail(null); return }
+      if (advancedOpen) { setAdvancedOpen(false); return }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [askConfirm, permMenuOpen, profileMenuOpen, moreMenuOpen, docPickerOpen, cmdMenu, taskModal, taskDetail, advancedOpen])
 
   // 切换会话/任务时清空 B 档会话级状态（diff / 终端 / 规划进度 / 引用）
   const resetSessionExtras = () => {
@@ -363,20 +598,72 @@ export default function App() {
     setCmdMenu(null)
   }
 
+  /**
+   * 历史回放：按轮读取 run_events，把 tool_start / tool_output / tool_end 还原成执行卡，
+   * 按 created_at 与 run 起止时间对齐到对应助手消息上（只回放最近 8 轮，避免拉取过多事件）。
+   */
+  const replayTools = async (id: string, msgs: ChatMsg[], times: Record<string, string>) => {
+    try {
+      const { runs } = await api.sessionRuns(id)
+      const recent = (runs || []).slice(-8)
+      if (!recent.length) return
+      const used = new Set<string>()
+      const patches: Array<{ msgId: string; runId: string; tools: ToolCall[]; review?: ChatMsg['review'] }> = []
+      const assistants = msgs.filter((m) => m.role === 'assistant')
+      const revAssistants = [...assistants].reverse()
+      // 从最近一轮往前配对：助手消息在本轮结束后才落库，因此取 created_at >= run.started_at 的最新一条
+      for (const r of [...recent].reverse()) {
+        const target = revAssistants.find((m) => !used.has(m.id)
+          && (!r.started_at || !times[m.id] || times[m.id] >= r.started_at))
+        if (!target) continue
+        used.add(target.id)
+        const { events } = await api.runEventsTyped(r.run_id, 0, 1000)
+        const tools = toolsFromEvents(events || [])
+        // F-44 后台复核：复核结论落 run_events（event=review），回放时还原复核卡
+        const revEv = (events || []).find((e) => e.event === 'review')
+        const review = revEv ? {
+          met: typeof revEv.payload?.met === 'boolean' ? revEv.payload.met as boolean : null,
+          summary: String(revEv.payload?.summary || ''),
+          gaps: Array.isArray(revEv.payload?.gaps) ? (revEv.payload.gaps as unknown[]).map(String) : [],
+        } as ChatMsg['review'] : undefined
+        if (tools.length || review) patches.push({ msgId: target.id, runId: r.run_id, tools, review })
+      }
+      if (!patches.length) return
+      // 以当前桶为基准合并：期间若已追加新消息或实时工具卡，都不会被历史数据覆盖
+      writeSessionMessages(id, (prev) => prev.map((m) => {
+        const hit = patches.find((p) => p.msgId === m.id)
+        if (!hit || m.tools?.length) return m
+        return { ...m, tools: hit.tools, run_id: hit.runId, review: m.review || hit.review }
+      }))
+    } catch { /* 轨迹不可用时静默降级为纯文本历史 */ }
+  }
+
+  /** 读取会话消息：写入会话桶并异步回放工具卡（旧会话也能看到当时的工具执行过程） */
+  const loadSessionMessages = async (id: string) => {
+    const raw = await api.messages(id)
+    const msgs = raw.map((m) => newMsg(m.role as ChatMsg['role'], m.content))
+    const times: Record<string, string> = {}
+    msgs.forEach((m, i) => { const ts = raw[i]?.created_at; if (ts) times[m.id] = ts })
+    writeSessionMessages(id, () => msgs)
+    void replayTools(id, msgs, times)
+  }
+
   const openSession = async (id: string) => {
-    if (busy) return
-    setSid(id)
+    // 运行中不再禁止切换：切回去时优先用内存桶（含正在流式更新的内容）
+    applySid(id)
     resetSessionExtras()
-    const msgs = await api.messages(id)
-    setMessages(msgs.map((m) => newMsg(m.role as ChatMsg['role'], m.content)))
+    const cached = bucketsRef.current[id]
+    if (cached) { setMessages(cached); return }
+    setLoadingSession(true)
+    try { await loadSessionMessages(id) } finally { setLoadingSession(false) }
   }
 
   const newSession = async () => {
     if (busy) return
     const { id } = await api.createSession()
     await refresh()
-    setSid(id)
-    setMessages([])
+    applySid(id)
+    writeSessionMessages(id, () => [])
     setAttachments([])
     setInput('')
     resetSessionExtras()
@@ -384,34 +671,46 @@ export default function App() {
   }
 
   const removeSession = async (id: string) => {
+    const title = sessions.find((s) => s.id === id)?.title || '未命名会话'
+    const ok = await confirmDialog({
+      title: `删除会话「${title}」？`,
+      desc: '会话内的消息会一并删除，且不可恢复；当前任务下其它会话不受影响。',
+      okText: '删除会话', danger: true,
+    })
+    if (!ok) return
     await api.deleteSession(id)
-    if (id === sid) { setSid(''); setMessages([]) }
+    delete bucketsRef.current[id]
+    if (id === sid) { applySid(''); writeSessionMessages('', () => []) }
     await refresh()
   }
 
   // ---------- 任务操作 ----------
   const openTask = async (id: string) => {
-    if (busy || id === taskId) return
+    if (id === taskId) return
     setTaskId(id)
-    setSid('')
-    setMessages([])
+    applySid('')
+    writeSessionMessages('', () => [])
     setAttachments([])
     resetSessionExtras()
-    const taskSessions = await api.sessions(id)
-    if (taskSessions.length) {
-      const first = taskSessions[0]
-      setSid(first.id)
-      const msgs = await api.messages(first.id)
-      setMessages(msgs.map((m) => newMsg(m.role as ChatMsg['role'], m.content)))
-    }
+    setLoadingSession(true)
+    try {
+      const taskSessions = await api.sessions(id)
+      if (taskSessions.length) {
+        const first = taskSessions[0]
+        applySid(first.id)
+        const cached = bucketsRef.current[first.id]
+        if (cached) setMessages(cached)
+        else await loadSessionMessages(first.id)
+      }
+    } finally { setLoadingSession(false) }
   }
 
   const newTaskSession = async () => {
     if (busy) return
     const { id } = await api.createTaskSession(taskId)
     await refresh()
-    setSid(id)
-    setMessages([])
+    applySid(id)
+    writeSessionMessages(id, () => [])
     setAttachments([])
     setInput('')
     resetSessionExtras()
@@ -424,8 +723,10 @@ export default function App() {
     const ws = taskModal.workspace.trim()
     if (taskModal.workspace_mode === 'existing' && !ws) {
       setStatus('请浏览选择或输入一个已有文件夹')
+      setTaskModal({ ...taskModal, error: '请浏览选择或输入一个已有文件夹' })
       return
     }
+    setTaskModal({ ...taskModal, error: undefined })
     try {
       if (taskModal.id) {
         await api.updateTask(taskModal.id, {
@@ -441,8 +742,8 @@ export default function App() {
           requirement: taskModal.requirement.trim(),
         })
         setTaskId(r.id)
-        setSid(r.session_id)
-        setMessages([])
+        applySid(r.session_id)
+        writeSessionMessages(r.session_id, () => [])
         setAttachments([])
         setToast(taskModal.requirement.trim()
           ? `已创建任务「${title}」，正在生成规划…`
@@ -453,6 +754,8 @@ export default function App() {
       await refresh()
     } catch (e) {
       setStatus(`任务保存失败：${(e as Error).message}`)
+      // 弹窗就地提示：不用关掉弹窗再去顶栏找原因
+      setTaskModal((cur) => (cur ? { ...cur, error: `保存失败：${(e as Error).message}` } : cur))
     }
   }
 
@@ -502,21 +805,64 @@ export default function App() {
     }
   }
 
-  // R10 计划三态审批：approve 进入执行 / keep_planning 带反馈重规划 / refuse 终止
-  const decidePlan = async (decision: 'approve' | 'keep_planning' | 'refuse') => {
+  // R17 交互卡答复：choice 选项 / freeText 自由输入 / cancelled 取消
+  const answerInteraction = async (req: InteractionRequest, choice: string,
+                                   freeText: string | null = null, cancelled = false) => {
+    setInteractionBusy(req.request_id)
+    try {
+      await api.decideInteraction(req.request_id, choice, freeText, cancelled)
+      setInteractions((prev) => prev.filter((x) => x.request_id !== req.request_id))
+      setInteractionInput((prev) => { const n = { ...prev }; delete n[req.request_id]; return n })
+      setStatus(cancelled ? '已取消本次提问' : '已提交选择，助手继续执行…')
+    } catch (e) {
+      setStatus(`提交失败：${(e as Error).message}`)
+    } finally {
+      setInteractionBusy('')
+    }
+  }
+
+  // 页面刷新/重连后恢复挂起的交互卡（与权限确认卡同一思路）
+  useEffect(() => {
+    let alive = true
+    const poll = async () => {
+      try {
+        const r = await api.pendingInteractions()
+        if (!alive) return
+        const items = (r.pending || []).map((p) => p.detail).filter(Boolean)
+        if (items.length) setInteractions((prev) => {
+          const seen = new Set(prev.map((x) => x.request_id))
+          return [...prev, ...items.filter((x) => !seen.has(x.request_id))]
+        })
+      } catch { /* 引擎未就绪时忽略 */ }
+    }
+    void poll()
+    const timer = window.setInterval(() => { void poll() }, 5000)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [])
+
+  // R10 计划三态审批：approve 批准并立即执行 / keep_planning 带反馈重规划 / refuse 终止
+  const decidePlan = async (decision: 'approve' | 'keep_planning' | 'refuse', feedbackText = '') => {
     if (!planApproval) return
     let feedback = ''
     if (decision === 'keep_planning') {
-      feedback = window.prompt('请输入对这份计划的修改意见（将作为重新规划的依据）：', '') || ''
-      if (!feedback) return
+      feedback = feedbackText.trim()
+      // 没有意见时不弹原生 prompt，改为就地展开审批卡里的意见输入框
+      if (!feedback) { setPlanFeedbackOpen(true); return }
+      setPlanFeedbackOpen(false)
+      setPlanFeedback('')
     }
     setPlanDecisionBusy(true)
     try {
       const r = await api.decidePlan(planApproval.id, decision, feedback)
-      setPlanApproval(null)
       if (decision === 'approve') {
-        setToast('已批准。下一轮对话将按这份计划执行。')
-      } else if (decision === 'refuse') {
+        // 批准即执行：否则会出现「已批准但不知道下一步」的悬空状态
+        setToast('已批准，开始执行计划…')
+        setTimeout(() => setToast(''), 2500)
+        await runApprovedPlan(r.plan?.id || planApproval.id)
+        return
+      }
+      if (decision === 'refuse') {
+        setPlanApproval(null)
         setToast('已拒绝这份计划。')
       } else {
         // keep_planning：后端会重新生成，再次弹审批卡
@@ -532,14 +878,15 @@ export default function App() {
     }
   }
 
-  // R10 直接手动执行已批准计划（用户不想再发一轮消息）
-  const executeApprovedPlan = async () => {
-    if (!planApproval) return
+  // R10 执行已批准计划（批准后自动执行；已批准计划也可手动触发，无需再发一轮消息）
+  const runApprovedPlan = async (planId: string) => {
     setPlanDecisionBusy(true)
     try {
       setStatus('计划已批准，开始执行…')
       setPlanApproval(null)
-      await api.executePlan(planApproval.id, (e, d) => {
+      setPlanFeedbackOpen(false)
+      setPlanFeedback('')
+      await api.executePlan(planId, (e, d) => {
         // 复用主对话 SSE 处理逻辑的最小子集：plan_* 事件透传到状态栏
         if (e === 'plan_step_end') {
           setPlanProgress((prev) => ({
@@ -568,13 +915,18 @@ export default function App() {
   }
 
   const removeTask = async (t: Task) => {
-    if (!window.confirm(`删除任务「${t.title}」及其全部会话和消息？此操作不可恢复。`)) return
+    const ok = await confirmDialog({
+      title: `删除任务「${t.title}」？`,
+      desc: '该任务下的全部会话、消息与文档归属会一并删除，此操作不可恢复。',
+      okText: '删除任务', danger: true,
+    })
+    if (!ok) return
     try {
       const r = await api.deleteTask(t.id)
       setTasks(r.tasks)
       if (t.id === taskId) {
         setTaskId(r.tasks[0]?.id || '')
-        setSid(''); setMessages([]); setAttachments([])
+        applySid(''); writeSessionMessages('', () => []); setAttachments([])
       }
       await refresh()
       setToast('任务已删除')
@@ -611,18 +963,21 @@ export default function App() {
   }
 
   // 打开设置中心前记录样式基线；未保存直接关闭时还原预览效果
-  // showModel：模型运行入口为 true；Agent 设置入口不展示模型页签（避免与侧栏模型运行歧义）
+  // showModel：模型运行入口为 true；侧栏设置入口不展示模型页签（避免与「模型运行」歧义）
   const openSettings = (tab: SettingsTab, showModel?: boolean) => {
     uiBaseline.current = ui
-    setSettingsTab(tab)
-    setSettingsShowModel(showModel !== undefined ? showModel : tab === 'model')
+    const withModel = showModel !== undefined ? showModel : tab === 'model'
+    // 记住上次页签：模型运行入口固定进模型页，其它入口优先回到上次停留的页
+    const last = tab === 'model' ? null : readLastSettingsTab(withModel)
+    setSettingsTab(last || tab)
+    setSettingsShowModel(withModel)
     setSettingsOpen(true)
   }
   const invokeSkillSession = async (sessionId: string) => {
     setSettingsOpen(false)
-    setSid(sessionId)
-    const msgs = await api.messages(sessionId)
-    setMessages(msgs.map((m) => newMsg(m.role as ChatMsg['role'], m.content)))
+    applySid(sessionId)
+    setLoadingSession(true)
+    try { await loadSessionMessages(sessionId) } finally { setLoadingSession(false) }
     setStatus('技能已就绪：输入内容即按该技能执行')
     taRef.current?.focus()
   }
@@ -639,20 +994,65 @@ export default function App() {
 
   const upload = async (file: File) => {
     setUploading((n) => n + 1)
+    setComposerError('')
     setStatus(`解析 ${file.name} …`)
     try {
       // 文档以任务为维度存放：上传时归入当前任务
       const info = await api.upload(file, taskId)
       const enriched = { ...info, name: info.name || file.name }
-      setDocsVersion((v) => v + 1)
       setAttachments((prev) => prev.some((a) => a.doc_id === info.doc_id) ? prev : [...prev, toAttachment(enriched)])
       setStatus(enriched.preflight?.over_limit
         ? `${file.name} 超限：${enriched.preflight.hint}`
         : `已加载 ${file.name} · 约 ${info.total_tokens} token，可直接问答`)
     } catch (e) {
-      setStatus(`解析失败：${(e as Error).message}`)
+      const msg = (e as Error).message
+      setStatus(`解析失败：${msg}`)
+      // 就地提示：上传失败的原因要出现在输入框旁，而不是只在顶栏闪一下
+      setComposerError(`${file.name} 解析失败：${msg}`)
+      // 网络层失败说明引擎可能没在运行：联动状态检测，挂出重连横幅并开始自动重试
+      if (msg.includes('无法连接引擎')) void refresh()
     } finally {
       setUploading((n) => n - 1)
+    }
+  }
+
+  /** 本任务文档弹层：拉取当前任务的文档（文档按任务维度存放）。 */
+  const loadTaskDocs = async () => {
+    setDocPickerLoading(true)
+    try {
+      const list = await api.documents(taskId)
+      setDocPickerDocs(list.map((x) => ({
+        ...(x as unknown as DocInfo),
+        doc_id: String(x.doc_id || x.id || ''),
+        name: String(x.name || '未命名文件'),
+      })))
+    } catch (e) {
+      setComposerError(`文档列表加载失败：${(e as Error).message}`)
+    } finally {
+      setDocPickerLoading(false)
+    }
+  }
+
+  const toggleDocPicker = () => {
+    if (docPickerOpen) { setDocPickerOpen(false); return }
+    setDocPickerOpen(true)
+    void loadTaskDocs()
+  }
+
+  /** 把已存文档重新挂回附件（跨会话复用，不必重新上传）。 */
+  const attachDoc = (d: DocInfo) => {
+    setAttachments((prev) => (prev.some((a) => a.doc_id === d.doc_id) ? prev : [...prev, toAttachment(d)]))
+  }
+
+  /** 删除文档：同时移出附件，并清理库记录与解析文件。 */
+  const removeDocFile = async (d: DocInfo) => {
+    try {
+      await api.deleteDocument(d.doc_id)
+      setAttachments((prev) => prev.filter((a) => a.doc_id !== d.doc_id))
+      setDocPickerDocs((prev) => prev.filter((x) => x.doc_id !== d.doc_id))
+      setStatus(`已删除 ${d.name}`)
+    } catch (e) {
+      setComposerError(`删除失败：${(e as Error).message}`)
     }
   }
 
@@ -660,7 +1060,10 @@ export default function App() {
     for (const f of Array.from(files)) {
       const ok = /\.(pdf|docx?|pptx?|xlsx?|xlsm|txt|md|png|jpe?g|webp)$/i.test(f.name)
       if (ok) void upload(f)
-      else setStatus(`不支持的文件类型：${f.name}`)
+      else {
+        setStatus(`不支持的文件类型：${f.name}`)
+        setComposerError(`不支持的文件类型：${f.name}`)
+      }
     }
   }
 
@@ -681,9 +1084,10 @@ export default function App() {
     if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files)
   }
 
-  /** 按 request_id 更新任意消息里的执行卡片（决定提交可能在用户滚动后进行）。 */
+  /** 按 request_id 更新任意消息里的执行卡片（决定提交可能在用户离开该会话后进行）。 */
   const updateToolByRequest = (rid: string, fn: (t: ToolCall) => ToolCall) => {
-    setMessages((prev) => prev.map((m) => ({
+    const targetSid = ridSidRef.current[rid] ?? sidRef.current
+    writeSessionMessages(targetSid, (prev) => prev.map((m) => ({
       ...m, tools: m.tools?.map((t) => (t.request_id === rid ? fn(t) : t)),
     })))
   }
@@ -696,6 +1100,7 @@ export default function App() {
       status: decision === 'deny' || decision === 'cancel' ? 'denied' : 'running',
     }))
     pendingRef.current = pendingRef.current.filter((x) => x !== rid)
+    if (!pendingRef.current.length) setWaitingSid('')
     try {
       await api.decidePermission(rid, decision)
       setStatus(decision === 'deny' ? '已拒绝，命令未执行' : '已批准，正在执行…')
@@ -709,7 +1114,7 @@ export default function App() {
   }
 
   const toggleTool = (cid: string) => {
-    setMessages((prev) => prev.map((m) => ({
+    writeSessionMessages(sidRef.current, (prev) => prev.map((m) => ({
       ...m, tools: m.tools?.map((t) => t.call_id === cid ? { ...t, expanded: t.expanded === false } : t),
     })))
   }
@@ -736,7 +1141,13 @@ export default function App() {
 
   const send = async (preset?: string) => {
     const text = (preset ?? input).trim()
-    if (!text || busy) return
+    if (!text) return
+    // 生成中按 Enter 不再静默忽略，给出可执行的下一步
+    if (busy) {
+      setToast('正在生成回复：可点「停止」中断，或等本轮结束后再发送')
+      setTimeout(() => setToast(''), 2500)
+      return
+    }
     // A3 守卫：模型未连接 / 无任务时禁止发送，并引导到对应入口
     if (!canChat) {
       if (guardHint?.action === 'model') { setStatus(guardHint.text); openSettings('model') }
@@ -745,12 +1156,14 @@ export default function App() {
     }
     setInput('')
     setBusy(true)
+    // 用户主动发送时回到会话底部，确保能看到自己这条与后续流式回复
+    pinnedRef.current = true
     let currentSid = sid
     try {
       if (!currentSid) {
         const { id } = await api.createSession('新会话', taskId)
         currentSid = id
-        setSid(id)
+        applySid(id)
         await refresh()
       }
     } catch (e) {
@@ -766,7 +1179,9 @@ export default function App() {
     if (sentMentions.length) userId.mentions = sentMentions
     const assistant = newMsg('assistant', '')
     assistant.streaming = true
-    setMessages((prev) => [...prev, userId, assistant])
+    // 写入本轮所属会话的桶：即使用户中途切到别的会话，流式更新也不会丢
+    writeSessionMessages(currentSid, (prev) => [...prev, userId, assistant])
+    setRunningSid(currentSid)
     setAttachments([])
     setImages([])
     setMentions([])
@@ -777,7 +1192,7 @@ export default function App() {
     abortRef.current = ctrl
     runIdRef.current = null
     const updateLast = (fn: (m: ChatMsg) => ChatMsg) => {
-      setMessages((prev) => prev.map((m) => (m.id === assistant.id ? fn(m) : m)))
+      writeSessionMessages(currentSid, (prev) => prev.map((m) => (m.id === assistant.id ? fn(m) : m)))
     }
 
     try {
@@ -791,6 +1206,8 @@ export default function App() {
         else if (event === 'permission_request') {
           const rid = String(data.request_id || '')
           if (rid && !pendingRef.current.includes(rid)) pendingRef.current.push(rid)
+          if (rid) ridSidRef.current[rid] = currentSid
+          setWaitingSid(currentSid)
           setStatus('等待你确认高危命令…')
           updateLast((m) => ({
             ...m,
@@ -819,7 +1236,7 @@ export default function App() {
               detail: String(data.detail || ''), danger: Boolean(data.danger),
               risk: String(data.risk || ''), cwd: String(data.cwd || ''),
               shell: String(data.shell || ''), args: data.args,
-              output: [], expanded: true,
+              output: [], expanded: false,
             }
             if (idx >= 0) tools[idx] = { ...tools[idx], ...patch }
             else tools.push(patch)
@@ -832,7 +1249,12 @@ export default function App() {
           updateLast((m) => ({
             ...m,
             tools: (m.tools || []).map((t) => t.call_id === cid
-              ? { ...t, output: [...(t.output || []), line].slice(-400) } : t),
+              ? {
+                ...t,
+                output: [...(t.output || []), line].slice(-400),
+                // 记录累计行数（含被 400 行缓冲丢弃的部分），供折叠提示展示真实的省略量
+                output_total: (t.output_total ?? (t.output?.length || 0)) + 1,
+              } : t),
           }))
         }
         else if (event === 'tool_end') {
@@ -847,17 +1269,23 @@ export default function App() {
               duration_ms: Number(data.duration_ms || 0),
               command: String(data.command || ''), title: String(data.title || ''),
             }
-            const fallback = content ? content.split('\n').slice(0, 80).map((l) => clampLine(l)) : []
+            const allLines = content ? content.split('\n') : []
+            const fallback = allLines.slice(0, 80).map((l) => clampLine(l))
             if (idx >= 0) {
               const cur = tools[idx]
-              tools[idx] = { ...cur, ...patch, output: cur.output?.length ? cur.output : fallback }
+              tools[idx] = {
+                ...cur, ...patch,
+                output: cur.output?.length ? cur.output : fallback,
+                // 用完整 content 的行数校正累计行数，避免省略提示少算
+                output_total: Math.max(cur.output_total || 0, allLines.length),
+              }
               } else {
               tools.push({
                 call_id: cid, name: String(data.name || ''), status,
                 ok: Boolean(data.ok), meta: (data.meta as Record<string, unknown>) || {},
                 duration_ms: Number(data.duration_ms || 0),
                 command: String(data.command || ''), title: String(data.title || ''),
-                output: fallback, expanded: true,
+                output: fallback, output_total: allLines.length, expanded: false,
               })
             }
             return { ...m, tools }
@@ -875,8 +1303,9 @@ export default function App() {
                 ? String(targs.old || '').split('\n').slice(0, 200).map((l) => clampLine(l, 2000))
                 : []
               setDiffs((prev) => [...prev.slice(-9), { path, kind: tname as 'write' | 'edit', added, removed, at: Date.now() }])
-              setPanelOpen(true)
               setPanelTab('diff')
+              // 用户手动收起过面板时只切页签，不再强行弹出（避免把正在阅读的对话挤窄）
+              if (!panelDismissedRef.current) setPanelOpen(true)
             }
           }
           // B2：终端回看——bash 命令与输出留存
@@ -929,8 +1358,21 @@ export default function App() {
           // plan_generated 是新生成的；plan_awaiting_approval 是已有待审批计划的提醒。
           const pv = data.plan as PlanView | undefined
           if (pv) {
+            // 新计划进来时收起上一版的意见输入，避免残留内容
+            setPlanFeedbackOpen(false)
+            setPlanFeedback('')
             setPlanApproval(pv)
             setStatus(String(data.text || (event === 'plan_generated' ? '已生成计划，请审批' : '已有待审批计划')))
+          }
+        }
+        else if (event === 'interaction_request') {
+          // R17：模型 ask_user 挂起，等用户答复。不设超时，取消走「取消」按钮。
+          const req = data as unknown as InteractionRequest
+          if (req && req.request_id) {
+            setInteractions((prev) => (
+              prev.some((x) => x.request_id === req.request_id) ? prev : [...prev, req]
+            ))
+            setStatus('助手正在等你确认…')
           }
         }
         else if (event === 'step_start') {
@@ -984,12 +1426,18 @@ export default function App() {
       if (ids.length) void api.cancelPermissions(ids).catch(() => {})
       const aborted = (e as Error).message.includes('abort')
       const msg = aborted ? '已停止生成' : `请求失败：${(e as Error).message}`
-      updateLast((m) => ({ ...m, streaming: false, content: m.content || msg, error: true }))
+      // 用户主动停止不是错误：只标记 stopped（中性提示），不套用错误样式
+      updateLast((m) => (aborted
+        ? { ...m, streaming: false, stopped: true, content: m.content || msg }
+        : { ...m, streaming: false, content: m.content || msg, error: true }))
       if (!aborted) setSessionStates((prev) => ({ ...prev, [currentSid]: 'error' }))
-      setStatus('请求失败')
+      setStatus(aborted ? '已停止生成' : '请求失败')
     } finally {
       pendingRef.current = []
       setBusy(false)
+      // 本轮结束：清掉运行中 / 待审批标记，侧栏状态点回到历史结果
+      setRunningSid('')
+      setWaitingSid('')
       abortRef.current = null
       runIdRef.current = null
     }
@@ -1030,8 +1478,9 @@ export default function App() {
   const copyMessage = async (m: ChatMsg) => {
     try {
       await navigator.clipboard.writeText(m.content)
-      setMessages((prev) => prev.map((x) => x.id === m.id ? { ...x, copied: true } : x))
-      setTimeout(() => setMessages((prev) => prev.map((x) => x.id === m.id ? { ...x, copied: false } : x)), 1500)
+      writeSessionMessages(sidRef.current, (prev) => prev.map((x) => x.id === m.id ? { ...x, copied: true } : x))
+      setTimeout(() => writeSessionMessages(sidRef.current,
+        (prev) => prev.map((x) => x.id === m.id ? { ...x, copied: false } : x)), 1500)
     } catch { setStatus('复制失败，请手动选择文本') }
   }
 
@@ -1052,6 +1501,27 @@ export default function App() {
 
   const currentTask = tasks.find((t) => t.id === taskId)
 
+  /**
+   * 上手示例只填入输入框：不直接发送，也不覆盖已有草稿（有内容时换行追加）。
+   * 需要工作目录的示例会给一句提示，但仍允许先填后改。
+   */
+  const fillExample = (ex: { text: string; needTask?: boolean }) => {
+    setInput((prev) => {
+      const base = prev.replace(/\s+$/, '')
+      return base ? `${base}\n${ex.text}` : ex.text
+    })
+    if (ex.needTask && !currentTask?.workspace) {
+      setToast('这个示例需要工作目录：先在「新建任务」里选一个工作区，效果更好')
+      setTimeout(() => setToast(''), 4000)
+    }
+    requestAnimationFrame(() => {
+      const el = taRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+  }
+
   /* ---- A3 输入守卫：模型可用 + 存在任务，否则禁用输入并给出下一步引导 ---- */
   const modelReady = !!profile
   const hasTask = tasks.length > 0
@@ -1071,13 +1541,22 @@ export default function App() {
   const changePreset = async (preset: string) => {
     setPermMenuOpen(false)
     if (preset === env?.permission_preset) return
-    if (preset === 'full_access' && !window.confirm('完全访问将允许 agent 读写全机任意路径并执行命令，确定开启？')) return
+    if (preset === 'full_access') {
+      const ok = await confirmDialog({
+        title: '开启完全访问权限？',
+        desc: 'agent 将可以读写全机任意路径并执行命令，请仅在完全信任当前任务时使用。',
+        okText: '开启完全访问', danger: true,
+      })
+      if (!ok) return
+    }
     try {
       setEnv(await api.setPermission(preset))
       setToast(`权限已切换：${PRESETS[preset]?.label || preset}`)
       setTimeout(() => setToast(''), 2500)
     } catch (e) {
       setStatus(`权限切换失败：${(e as Error).message}`)
+      setToast(`权限切换失败：${(e as Error).message}`)
+      setTimeout(() => setToast(''), 3000)
     }
   }
 
@@ -1142,7 +1621,7 @@ export default function App() {
         setToast(r.compacted ? `已压缩历史：保留 ${r.kept} 条` : (r.note || '历史较少，无需压缩'))
         setTimeout(() => setToast(''), 3000)
         const msgs = await api.messages(sid)
-        setMessages(msgs.map((m) => newMsg(m.role as ChatMsg['role'], m.content)))
+        writeSessionMessages(sid, () => msgs.map((m) => newMsg(m.role as ChatMsg['role'], m.content)))
         setStatus('就绪')
       } catch (e) {
         setStatus(`压缩失败：${(e as Error).message}`)
@@ -1229,13 +1708,28 @@ export default function App() {
     profile?.model_id || '未连接模型',
   ].join(' · ')
 
+  // 发送快捷键提示跟随「交互习惯」设置，避免提示与实际行为不一致
+  const sendKey = ui.send_with === 'enter' ? 'Enter' : 'Ctrl+Enter'
+  const newlineKey = ui.send_with === 'enter' ? 'Shift+Enter' : 'Enter'
+  const sendHint = `${sendKey} 发送，${newlineKey} 换行`
+  // 顶栏状态点：按错误 / 待处理 / 运行中 / 正常四态着色，代替恒亮的绿点
+  const statusLevel: 'ok' | 'busy' | 'warn' | 'error' = engineDead
+    ? 'error'
+    : /失败|异常|错误|拒绝|超时|不可用/.test(status)
+      ? 'error'
+      : /等待|待你|请先|需要你|需确认/.test(status)
+        ? 'warn'
+        : busy || /正在|…/.test(status)
+          ? 'busy'
+          : 'ok'
+
   return (
     <div className="app"
       data-theme={ui.theme} data-accent={ui.accent} data-density={ui.density}
       style={{
         '--font-scale': String(ui.font_scale / 100),
         '--sidebar-w': `${ui.sidebar_width}px`,
-        '--inspector-w': `${ui.inspector_width}px`,
+        '--panel-w': `${ui.panel_width ?? 400}px`,
       } as CSSProperties}
       onDragOver={(e) => { e.preventDefault(); setDropActive(true) }} onDragLeave={(e) => {
       if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropActive(false)
@@ -1272,7 +1766,11 @@ export default function App() {
         <div className="task-scroll">
           {tasks.map((t) => (
             <div key={t.id} className={`task-row ${t.id === taskId ? 'active' : ''}`}
-              onClick={() => void openTask(t.id)}>
+              role="button" tabIndex={0} aria-current={t.id === taskId}
+              onClick={() => void openTask(t.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openTask(t.id) }
+              }}>
               <span className={`task-status ${t.status}`} title={t.status === 'active' ? '进行中' : t.status === 'paused' ? '已暂停' : '已完成'} />
               <span className="task-info">
                 <b title={t.title}>{t.title}</b>
@@ -1325,11 +1823,16 @@ export default function App() {
             <div key={label} className="session-group">
               <div className="group-label">{label}</div>
               {items.map((s) => (
-                <div key={s.id} className={`session-row ${s.id === sid ? 'active' : ''}`} onClick={() => void openSession(s.id)}>
-                  {/* A2 状态点：待审批 > 运行中 > 上轮失败/完成（其余会话显示历史结果） */}
+                <div key={s.id} className={`session-row ${s.id === sid ? 'active' : ''}`}
+                  role="button" tabIndex={0} aria-current={s.id === sid}
+                  onClick={() => void openSession(s.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openSession(s.id) }
+                  }}>
+                  {/* A2 状态点：待审批 > 运行中 > 上轮失败/完成（运行中按会话 id 判定，切走也能看到） */}
                   {(() => {
-                    const waiting = busy && s.id === sid && messages.some((m) => (m.tools || []).some((t) => t.status === 'confirm'))
-                    const running = busy && s.id === sid && !waiting
+                    const waiting = waitingSid === s.id
+                    const running = runningSid === s.id && !waiting
                     const st = waiting ? 'pending' : running ? 'running' : (sessionStates[s.id] || '')
                     const tip = { pending: '等待审批确认', running: '执行中', ok: '上轮已完成', error: '上轮执行失败' }[st]
                     return st ? <span className={`sess-dot ${st}`} title={tip} /> : <Icon name="chat" size={15} />
@@ -1345,16 +1848,17 @@ export default function App() {
           {!filteredSessions.length && <div className="side-empty">该任务还没有会话<br /><span>点上方 + 新建</span></div>}
         </div>
         <div className="side-foot">
-          <button className="side-model" title="模型运行（连接 / 切换 / 超时）" onClick={() => openSettings('model', true)}>
+          {/* 模型状态只读指示：连接/切换入口统一在顶栏模型按钮，避免同一入口出现两次 */}
+          <div className="side-model static" title="当前模型状态；连接、切换与超时设置请在顶部模型按钮操作">
             <div className="side-model-dot" />
             <div className="side-model-info">
               <strong title={profile?.model_id || '未连接'}>{profile?.model_id || '未连接'}</strong>
               <span>{profile?.is_multimodal ? '多模态' : '纯文本'} · {mode === 'large' ? '原生上下文' : '精算上下文'}</span>
             </div>
-            <Icon name="settings" size={14} />
-          </button>
-          <button className="side-settings" title="Agent 设置（文档 · 样式 · 画像 · 扩展 · 权限）" onClick={() => openSettings('appearance', false)}>
-            <Icon name="settings" size={14} /> Agent 设置 <Icon name="chevron" size={13} />
+            <span className={`side-model-state ${profile ? 'on' : 'off'}`}>{profile ? '已连接' : '未连接'}</span>
+          </div>
+          <button className="side-settings" title="设置（样式 · 画像 · 扩展 · 权限）" onClick={() => openSettings('appearance', false)}>
+            <Icon name="settings" size={14} /> 设置 <Icon name="chevron" size={13} />
           </button>
           <div className="side-foot-hint">本地运行 · 数据不出机器</div>
         </div>
@@ -1364,7 +1868,7 @@ export default function App() {
       <main className="main">
         <header className="topbar">
           <div className="top-title">
-            <span className="top-dot" />
+            <span className={`top-dot ${statusLevel}`} title={status} />
             {currentTask && (
               <span className="top-task" title={currentTask.goal || currentTask.title}>
                 <b>{currentTask.title}</b>
@@ -1422,27 +1926,42 @@ export default function App() {
                   : <span className="avatar-emoji">{persona.avatar}</span>}
               </button>
             )}
-            <button className="icon-btn" title="Agent 设置（文档 · 样式 · 画像 · 扩展 · 权限）" onClick={() => openSettings('appearance', false)}>
+            <button className="icon-btn" title="设置（样式 · 画像 · 扩展 · 权限）" onClick={() => openSettings('appearance', false)}>
               <Icon name="settings" size={16} />
             </button>
-            <label className="ctl">模式
-              <select value={mode} onChange={(e) => void changeMode(e.target.value)}>
-                <option value="auto">自动</option><option value="small">小模型精算</option><option value="large">大模型原生</option>
-              </select>
-            </label>
-            <label className="ctl">推理
-              <select value={reasoning} onChange={(e) => void changeReasoning(e.target.value)}>
-                <option value="off">关闭</option><option value="auto">自动</option><option value="on">开启</option>
-              </select>
-            </label>
-            {ui.show_budget && (
-              <div className="ctx-meter" title={budgetTitle}>
-                <div className="ctx-label">上下文 <b>{usage.used}</b>/{usage.total}</div>
-                <div className="ctx-track"><div className={`ctx-fill ${usage.level}`} style={{ width: `${Math.min(100, usage.ratio * 100)}%` }} /></div>
-              </div>
-            )}
+            {/* 更多：模式 / 推理等低频参数收进菜单，顶栏只留主操作 */}
+            <div className="more-wrap">
+              <button className={`icon-btn ${moreMenuOpen ? 'on' : ''}`} title="更多（运行模式 / 推理）"
+                onClick={() => setMoreMenuOpen((v) => !v)}>
+                <Icon name="dots" size={16} />
+              </button>
+              {moreMenuOpen && (
+                <>
+                  <div className="menu-mask" onClick={() => setMoreMenuOpen(false)} />
+                  <div className="profile-menu more-menu">
+                    <div className="pm-title">运行参数</div>
+                    <label className="ctl ctl-block">模式
+                      <select value={mode} onChange={(e) => void changeMode(e.target.value)}>
+                        <option value="auto">自动</option><option value="small">小模型精算</option><option value="large">大模型原生</option>
+                      </select>
+                    </label>
+                    <label className="ctl ctl-block">推理
+                      <select value={reasoning} onChange={(e) => void changeReasoning(e.target.value)}>
+                        <option value="off">关闭</option><option value="auto">自动</option><option value="on">开启</option>
+                      </select>
+                    </label>
+                    <div className="more-hint">上下文占用与轮数见输入框下方遥测条</div>
+                  </div>
+                </>
+              )}
+            </div>
             <button className={`icon-btn ${panelOpen ? 'on' : ''}`} title={panelOpen ? '收起产物面板' : '产物面板（文件 / 预览 / 改动 / 终端）'}
-              onClick={() => setPanelOpen((v) => !v)}><Icon name="folder" size={16} /></button>
+              onClick={() => setPanelOpen((v) => {
+                const next = !v
+                // 记住用户的显式选择：收起后不再被写文件事件自动弹开
+                panelDismissedRef.current = !next
+                return next
+              })}><Icon name="folder" size={16} /></button>
           </div>
         </header>
 
@@ -1459,8 +1978,8 @@ export default function App() {
               <b>计划待审批</b>
               <span className="pa-status">状态：{planApproval.status}</span>
               <button className="icon-btn" title="关闭（稍后仍可在任务详情里审批）"
-                onClick={() => setPlanApproval(null)}>
-                <Icon name="x" size={14} />
+                onClick={() => { setPlanApproval(null); setPlanFeedbackOpen(false); setPlanFeedback('') }}>
+                <Icon name="close" size={14} />
               </button>
             </div>
             <pre className="pa-content">{planApproval.human_readable || planApproval.content}</pre>
@@ -1470,7 +1989,7 @@ export default function App() {
                 ✓ 批准并执行
               </button>
               <button className="btn" disabled={planDecisionBusy}
-                onClick={() => void decidePlan('keep_planning')}>
+                onClick={() => setPlanFeedbackOpen((v) => !v)}>
                 ✎ 要求重新规划
               </button>
               <button className="btn danger" disabled={planDecisionBusy}
@@ -1478,19 +1997,86 @@ export default function App() {
                 ✕ 拒绝
               </button>
               <button className="btn ghost" disabled={planDecisionBusy || planApproval.status !== 'approved'}
-                title="已批准时，可直接执行，不必再发一轮消息"
-                onClick={() => void executeApprovedPlan()}>
+                title={planApproval.status === 'approved'
+                  ? '直接执行这份已批准的计划'
+                  : '仅对已批准的计划可用；点「批准并执行」会直接开始执行'}
+                onClick={() => void runApprovedPlan(planApproval.id)}>
                 ▶ 立即执行
               </button>
             </div>
+            {planFeedbackOpen && (
+              <div className="pa-feedback">
+                <textarea autoFocus rows={2} value={planFeedback}
+                  onChange={(e) => setPlanFeedback(e.target.value)}
+                  placeholder="说明这份计划要怎么改，例如：步骤 2 先输出清单再落表，验收标准补上字数上限" />
+                <div className="pa-feedback-actions">
+                  <button className="btn ghost sm"
+                    onClick={() => { setPlanFeedbackOpen(false); setPlanFeedback('') }}>取消</button>
+                  <button className="btn primary sm" disabled={!planFeedback.trim() || planDecisionBusy}
+                    onClick={() => void decidePlan('keep_planning', planFeedback)}>
+                    提交意见并重新规划
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
+        {/* R17：交互卡——模型 ask_user 时挂起，等用户选择/输入/取消 */}
+        {view === 'chat' && interactions.map((req) => (
+          <div key={req.request_id} className="plan-approval-card interaction-card" role="dialog"
+            aria-label="助手提问">
+            <div className="pa-header">
+              <Icon name="wrench" size={16} />
+              <b>助手需要你确认</b>
+              <span className="pa-status">等待答复</span>
+            </div>
+            {req.context && <pre className="pa-content ic-context">{req.context}</pre>}
+            <div className="ic-question">{req.question}</div>
+            <div className="pa-actions ic-options">
+              {req.options.map((opt) => (
+                <button key={opt} className="btn" disabled={interactionBusy === req.request_id}
+                  onClick={() => void answerInteraction(req, opt)}>{opt}</button>
+              ))}
+              {req.allow_input && (
+                <div className="ic-input-row">
+                  <input value={interactionInput[req.request_id] || ''}
+                    placeholder="输入你的答复…"
+                    onChange={(e) => setInteractionInput((v) => ({ ...v, [req.request_id]: e.target.value }))} />
+                  <button className="btn primary"
+                    disabled={interactionBusy === req.request_id || !(interactionInput[req.request_id] || '').trim()}
+                    onClick={() => void answerInteraction(
+                      req, interactionInput[req.request_id] || '',
+                      interactionInput[req.request_id] || '')}>
+                    提交
+                  </button>
+                </div>
+              )}
+              <button className="btn ghost" disabled={interactionBusy === req.request_id}
+                onClick={() => void answerInteraction(req, '', null, true)}>取消</button>
+            </div>
+          </div>
+        ))}
         {view === 'trace' ? (
           /* B1：轨迹视图——按轮 / 块 / 记录三层展开 run_events */
           <TraceView sid={sid} highlightCall={highlightCall} busy={busy} />
         ) : (
-        <div className="chat-scroll">
-          {messages.length === 0 ? (
+        <div className="chat-scroll" ref={chatScrollRef} onScroll={onChatScroll}>
+          {loadingSession ? (
+            /* 切换会话/任务时先出骨架，避免闪一下空欢迎页 */
+            <div className="chat-skeleton" aria-busy="true" aria-label="正在加载会话">
+              <div className="sk-row">
+                <span className="sk-avatar" />
+                <div className="sk-lines">
+                  <div className="sk-line w40" /><div className="sk-line w85" /><div className="sk-line w60" />
+                </div>
+              </div>
+              <div className="sk-row user"><div className="sk-bubble" /></div>
+              <div className="sk-row">
+                <span className="sk-avatar" />
+                <div className="sk-lines"><div className="sk-line w60" /><div className="sk-line w85" /></div>
+              </div>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="welcome">
               <img src={LOGO} alt="" className="welcome-logo" />
               <h1>本地小模型，也能好好干活</h1>
@@ -1498,13 +2084,18 @@ export default function App() {
                 <span>推理默认关闭，文档离线解析后按需检索，不撑爆上下文。</span></p>
               <div className="examples">
                 {EXAMPLES.map((ex) => (
-                  <button key={ex.title} className="example" onClick={() => void send(ex.text)} disabled={busy}>
+                  <button key={ex.title} className="example" title={`填入输入框：${ex.text}`}
+                    onClick={() => fillExample(ex)}>
                     <span className="example-icon"><Icon name={ex.icon} size={18} /></span>
-                    <span><strong>{ex.title}</strong><small>{ex.text}</small></span>
+                    <span>
+                      <strong>{ex.title}{ex.needTask && <em className="example-need">需要工作目录</em>}</strong>
+                      <small>{ex.text}</small>
+                    </span>
                     <Icon name="chevron" size={14} />
                   </button>
                 ))}
               </div>
+              <p className="example-note">点示例只会填进输入框，可继续改；带「需要工作目录」的示例会在当前任务的工作区里读写文件。</p>
             </div>
           ) : (
             <div className="messages">
@@ -1523,6 +2114,7 @@ export default function App() {
                     <div className="msg-head">
                       <span className="role-name">{m.role === 'user' ? '你' : m.role === 'assistant' ? '助手' : m.role}</span>
                       {m.streaming && <span className="typing">生成中…</span>}
+                      {!m.streaming && m.stopped && <span className="msg-stopped">已停止生成</span>}
                       {m.role === 'assistant' && !m.streaming && m.content && (
                         <button className="msg-copy" title="复制回答" onClick={() => void copyMessage(m)}>
                           <Icon name={m.copied ? 'check' : 'copy'} size={13} /> {m.copied ? '已复制' : '复制'}
@@ -1567,13 +2159,17 @@ export default function App() {
                         ))}
                       </div>
                     )}
-                    {/* 工具执行过程在上，最终结论在下（对齐主流 agent 阅读顺序） */}
+                    {/* 工具执行过程在上，最终结论在下（对齐主流 agent 阅读顺序）；连续调用折叠为一组单行摘要 */}
                     {!!m.tools?.length && (
                       <div className="tool-cards">
-                        {m.tools.map((t, i) => (
-                          <ExecCard key={t.call_id || i} t={t} onDecide={(rid, d) => void decide(rid, d)} onToggle={toggleTool}
+                        {m.tools.length > 1 ? (
+                          <ToolGroup tools={m.tools}
+                            onDecide={(rid, d) => void decide(rid, d)} onToggle={toggleTool}
                             onTrace={(cid) => { setHighlightCall(cid); setView('trace') }} />
-                        ))}
+                        ) : (
+                          <ExecCard t={m.tools[0]} onDecide={(rid, d) => void decide(rid, d)} onToggle={toggleTool}
+                            onTrace={(cid) => { setHighlightCall(cid); setView('trace') }} />
+                        )}
                       </div>
                     )}
                     <div className={`bubble ${m.role === 'assistant' ? 'rich' : ''}`}>
@@ -1625,7 +2221,6 @@ export default function App() {
               ))}
             </div>
           )}
-          <div ref={bottomRef} />
         </div>
         )}
 
@@ -1693,6 +2288,14 @@ export default function App() {
               <small>已唤醒技能：发送后技能全文将强制注入本轮对话</small>
             </div>
           )}
+          {/* 关键操作失败就地提示（上传 / 解析 / 文件类型） */}
+          {composerError && (
+            <div className="composer-error" role="alert">
+              <Icon name="info" size={12} />
+              <span>{composerError}</span>
+              <button title="关闭提示" onClick={() => setComposerError('')}>✕</button>
+            </div>
+          )}
           {/* B3：斜杠命令 / @ 引用 弹出菜单 */}
           {cmdMenu && (
             <div className="cmd-menu">
@@ -1728,12 +2331,59 @@ export default function App() {
           <div className="composer">
             <textarea ref={taRef} value={input} onChange={(e) => onInputChange(e.target.value)}
               onKeyDown={onKeyDown} onPaste={onPaste} rows={1} disabled={!canChat}
-              placeholder={attachments.length ? '针对已加载的附件提问…（Enter 发送，Shift+Enter 换行）' : '粘贴内容或输入消息…（可直接拖入文件）'} />
+              placeholder={attachments.length
+                ? `针对已加载的附件提问…（${sendHint}）`
+                : `粘贴内容或输入消息…（可直接拖入文件，${sendHint}）`} />
             <div className="composer-bar">
               <div className="composer-left">
                 <button className="tool-btn" title="上传附件（也可粘贴 / 拖拽文件）" onClick={() => fileRef.current?.click()}>
                   <Icon name="paperclip" size={17} />
                 </button>
+                {/* 本任务文档：跨会话复用已解析文档，或清理不再需要的文档 */}
+                <span className="doc-wrap">
+                  <button className={`tool-btn ${docPickerOpen ? 'on' : ''}`}
+                    title="本任务文档：查看 / 加入附件 / 删除"
+                    onClick={toggleDocPicker}>
+                    <Icon name="layers" size={17} />
+                  </button>
+                  {docPickerOpen && (
+                    <>
+                      <div className="menu-mask" onClick={() => setDocPickerOpen(false)} />
+                      <div className="doc-menu" role="dialog" aria-label="本任务文档">
+                        <div className="pm-title doc-menu-head">
+                          <span>本任务文档 · 共 {docPickerDocs.length} 份</span>
+                          <button className="doc-menu-refresh" disabled={docPickerLoading}
+                            onClick={() => void loadTaskDocs()}>{docPickerLoading ? '加载中…' : '刷新'}</button>
+                        </div>
+                        <div className="doc-menu-list">
+                          {docPickerDocs.map((d) => {
+                            const added = attachments.some((a) => a.doc_id === d.doc_id)
+                            return (
+                              <div key={d.doc_id} className="doc-menu-row">
+                                <span className={`file-badge ${d.type || 'txt'}`}>{(d.type || 'txt').slice(0, 3).toUpperCase()}</span>
+                                <span className="doc-menu-name">
+                                  <b title={d.name}>{d.name}</b>
+                                  <small>{d.blocks ?? 0} 块 · 约 {d.total_tokens ?? d.tokens ?? 0} token</small>
+                                </span>
+                                <button className="doc-menu-act" disabled={added}
+                                  onClick={() => attachDoc(d)}>{added ? '已加入' : '加入附件'}</button>
+                                <button className="doc-menu-del" title="删除文档（含解析结果）"
+                                  onClick={() => void removeDocFile(d)}>删除</button>
+                              </div>
+                            )
+                          })}
+                          {!docPickerDocs.length && !docPickerLoading && (
+                            <div className="doc-menu-empty">
+                              当前任务还没有文档<br />
+                              <span>点回形针上传或在输入框拖入文件，会自动归入本任务</span>
+                            </div>
+                          )}
+                        </div>
+                        <div className="doc-menu-foot">加入附件后可针对文档提问；删除会同时移除库记录与解析文件</div>
+                      </div>
+                    </>
+                  )}
+                </span>
                 <button className="tool-btn" title="添加图片（送入多模态视觉通道，最多 4 张）"
                   onClick={() => imageRef.current?.click()}><Icon name="file" size={17} /></button>
                 {/* A1：任务工作路径常驻指示（agent 的读写与执行目录） */}
@@ -1775,7 +2425,9 @@ export default function App() {
                   </span>
                 )}
                 <span className="composer-tip">
-                  {uploading ? '正在解析…' : attachments.length ? `${attachments.length} 个附件 · Enter 发送` : '支持粘贴文本、截图或拖入文档'}
+                  {uploading
+                    ? '正在解析…'
+                    : `${attachments.length ? `${attachments.length} 个附件 · ` : '支持粘贴文本、截图或拖入文档 · '}${sendKey} 发送`}
                 </span>
               </div>
               {busy ? (
@@ -1790,26 +2442,30 @@ export default function App() {
             onChange={(e) => { if (e.target.files) handleFiles(e.target.files); e.target.value = '' }} />
           <input ref={imageRef} type="file" hidden multiple accept="image/*"
             onChange={(e) => { onPickImages(e.target.files); e.target.value = '' }} />
-          {/* B5：常驻遥测条（L-21）——轮数 / Token / 占比 / 模型画像，点击展开精算明细 */}
-          <button className={`telemetry ${teleOpen ? 'open' : ''}`} onClick={() => setTeleOpen((v) => !v)}
-            title="点击展开 / 收起上下文精算明细">
-            <span className="tele-mono">{telemetryText}</span>
-            <Icon name="chevron" size={12} />
-          </button>
-          {teleOpen && (
-            <div className="tele-detail" onClick={() => setTeleOpen(false)}>
-              <div className="tele-line">{budgetTitle}</div>
-              {budget?.breakdown && budget.breakdown.mode !== 'large' && (
-                <div className="tele-grid">
-                  <span>可用输入 <b>{budget.breakdown.available_input}</b></span>
-                  <span>输出预留 <b>−{budget.breakdown.output_reserve}</b></span>
-                  <span>工具 schema <b>−{budget.breakdown.tool_schema_tokens}</b></span>
-                  <span>余量 <b>{budget.breakdown.headroom}</b></span>
-                  <span>校准 <b>×{budget.calibration?.factor ?? 1}</b></span>
-                  <span>模型 <b>{profile?.provider || '—'} · {mode === 'large' ? '原生上下文' : '精算'}</b></span>
+          {/* B5：上下文与遥测合并为一处（轮数 / Token / 占比 / 模型画像），点击展开精算明细 */}
+          {ui.show_budget && (
+            <>
+              <button className={`telemetry ${teleOpen ? 'open' : ''}`} onClick={() => setTeleOpen((v) => !v)}
+                title="点击展开 / 收起上下文精算明细">
+                <span className="tele-mono">{telemetryText}</span>
+                <Icon name="chevron" size={12} />
+              </button>
+              {teleOpen && (
+                <div className="tele-detail" onClick={() => setTeleOpen(false)}>
+                  <div className="tele-line">{budgetTitle}</div>
+                  {budget?.breakdown && budget.breakdown.mode !== 'large' && (
+                    <div className="tele-grid">
+                      <span>可用输入 <b>{budget.breakdown.available_input}</b></span>
+                      <span>输出预留 <b>−{budget.breakdown.output_reserve}</b></span>
+                      <span>工具 schema <b>−{budget.breakdown.tool_schema_tokens}</b></span>
+                      <span>余量 <b>{budget.breakdown.headroom}</b></span>
+                      <span>校准 <b>×{budget.calibration?.factor ?? 1}</b></span>
+                      <span>模型 <b>{profile?.provider || '—'} · {mode === 'large' ? '原生上下文' : '精算'}</b></span>
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
+            </>
           )}
         </div>
       </main>
@@ -1820,7 +2476,12 @@ export default function App() {
           taskId={taskId}
           tab={panelTab}
           onTab={(t) => setPanelTab(t)}
-          onClose={() => setPanelOpen(false)}
+          onClose={() => { panelDismissedRef.current = true; setPanelOpen(false) }}
+          onWidth={(w) => {
+            // 拖拽结束后持久化面板宽度：只更新本地 ui，避免整轮 refresh 打断输入
+            setUi((prev) => ({ ...prev, panel_width: w }))
+            void api.setPreferences({ ui: { panel_width: w } }).catch(() => {})
+          }}
           diffs={diffs}
           terminal={terminal}
           previewPath={panelPreviewPath}
@@ -1848,7 +2509,11 @@ export default function App() {
           sid={sid}
           onClose={() => setAdvancedOpen(false)}
           onNotice={(m) => setStatus(m)}
-          onSessionCreated={(id) => { void refresh(); setSid(id) }}
+          onSessionCreated={(id) => {
+            void refresh()
+            applySid(id)
+            writeSessionMessages(id, () => [])
+          }}
         />
       )}
 
@@ -1860,8 +2525,6 @@ export default function App() {
           onPreview={setUi}
           onSaved={onSettingsSaved}
           taskId={taskId}
-          docsVersion={docsVersion}
-          onNotice={(m) => { setStatus(m); void refresh() }}
           showModel={settingsShowModel}
           onInvokeSession={(sid2) => void invokeSkillSession(sid2)}
         />
@@ -1939,6 +2602,11 @@ export default function App() {
                   onChange={(e) => setTaskModal({ ...taskModal, requirement: e.target.value })}
                   placeholder="详细需求：做什么、约束是什么、验收标准……生成目标 / 决策点 / 步骤 / 验收的规划" />
               </label>
+              {taskModal.error && (
+                <div className="field-error" role="alert">
+                  <Icon name="info" size={12} /> {taskModal.error}
+                </div>
+              )}
             </div>
             <div className="panel-foot">
               <span className="foot-spacer" />
@@ -2043,7 +2711,26 @@ export default function App() {
           </div>
         </div>
       )}
-      {toast && <div className="toast">{toast}</div>}
+      {askConfirm && (
+        <div className="modal-mask" onMouseDown={(e) => { if (e.target === e.currentTarget) settleConfirm(false) }}>
+          <div className="modal confirm-modal" role="alertdialog" aria-modal="true" aria-label={askConfirm.title}>
+            <div className="modal-head">
+              <div>
+                <h2>{askConfirm.title}</h2>
+                {askConfirm.desc && <p>{askConfirm.desc}</p>}
+              </div>
+              <button className="icon-btn" title="关闭（Esc）" onClick={() => settleConfirm(false)}>✕</button>
+            </div>
+            <div className="panel-foot">
+              <span className="foot-spacer" />
+              <button className="btn ghost" onClick={() => settleConfirm(false)}>取消</button>
+              <button className={`btn ${askConfirm.danger ? 'danger' : 'primary'}`} autoFocus
+                onClick={() => settleConfirm(true)}>{askConfirm.okText || '确定'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
     </div>
   )
 }

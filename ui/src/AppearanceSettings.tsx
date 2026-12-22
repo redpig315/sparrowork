@@ -14,7 +14,7 @@ export const DEFAULT_UI: UIPreferences = {
   font_scale: 100,
   density: 'comfortable',
   sidebar_width: 248,
-  inspector_width: 288,
+  panel_width: 400,
   send_with: 'enter',
   show_budget: true,
 }
@@ -121,9 +121,9 @@ export default function AppearanceSettings({ ui, onPreview, onSaved }: Props) {
               onChange={(e) => change('sidebar_width', Number(e.target.value))} />
           </label>
           <label className="field wide">
-            <span>右侧检查器宽度 <b className="val">{form.inspector_width}px</b></span>
-            <input type="range" min="240" max="400" step="8" value={form.inspector_width}
-              onChange={(e) => change('inspector_width', Number(e.target.value))} />
+            <span>右侧产物面板宽度 <b className="val">{form.panel_width ?? 400}px</b></span>
+            <input type="range" min="320" max="560" step="8" value={form.panel_width ?? 400}
+              onChange={(e) => change('panel_width', Number(e.target.value))} />
           </label>
         </div>
         <div className="set-title sub">内容密度</div>

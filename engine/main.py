@@ -43,6 +43,8 @@ from .runtime import RunContext
 from .runlog import read_spill, spill_tool_output
 from .store import db
 from .userprofile import build_profile
+from . import user_persona as persona_mod
+from . import workflows as workflow_mod
 from . import skills as skill_mod
 from . import experts as expert_mod
 from .mcp import get_mcp_manager
@@ -119,6 +121,61 @@ _agent: AgentLoop | None = None
 _session_locks: dict[str, asyncio.Lock] = {}
 _session_lock_users: dict[str, int] = {}
 _active_runs: dict[str, RunContext] = {}
+
+# SSE 事件队列上限：客户端断开后没有人消费，事件不能在内存里无限堆积。
+# 每条事件入队前已由 pack() 写入 run_events，丢弃只影响「没人在看」的那部分。
+SSE_QUEUE_MAX = 1000
+
+
+class SseEventQueue:
+    """有界 SSE 事件队列：满了或消费者已断开就丢弃，保证运行不被内存拖死。"""
+
+    def __init__(self, maxsize: int = SSE_QUEUE_MAX) -> None:
+        self.maxsize = max(1, int(maxsize))
+        self.dropped = 0
+        self.consumer_gone = False
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=self.maxsize)
+
+    def put(self, chunk: str) -> bool:
+        """入队；消费者已断开或队列已满时丢弃并计数（事件仍已落库）。"""
+        if self.consumer_gone:
+            self.dropped += 1
+            return False
+        try:
+            self._queue.put_nowait(chunk)
+            return True
+        except asyncio.QueueFull:
+            self.dropped += 1
+            return False
+
+    def finish(self) -> None:
+        """写入结束哨兵：队列满时先丢最旧的一条，保证消费者不会永久挂住。"""
+        if self.consumer_gone:
+            return
+        while True:
+            try:
+                self._queue.put_nowait(None)
+                return
+            except asyncio.QueueFull:
+                try:
+                    self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+
+    async def get(self) -> str | None:
+        return await self._queue.get()
+
+    def close_consumer(self) -> None:
+        """客户端断开：丢弃积压并停止入队，运行本身继续（结果照常入库）。"""
+        self.consumer_gone = True
+        while True:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    def qsize(self) -> int:
+        return self._queue.qsize()
 
 
 async def _acquire_session_lock(session_id: str) -> asyncio.Lock:
@@ -223,6 +280,12 @@ async def permission_wait(request_id: str, timeout: float, signature: str) -> st
     return await perm_mod.broker.wait(request_id, timeout)
 
 
+async def interaction_wait(request_id: str, detail: dict) -> dict:
+    """R17 交互卡：无限期等待用户答复（取消时返回 cancelled）。"""
+    perm_mod.interaction_broker.create(request_id, detail)
+    return await perm_mod.interaction_broker.wait(request_id)
+
+
 # ---------- 启动探测 ----------
 # _reconnect 串行锁：配置保存、档案切换、chat 兜底可能并发触发，
 # 不加锁会交错重建 _adapter/_profile/_agent，正在跑的 agent 会拿到被置换的旧对象。
@@ -272,6 +335,8 @@ async def _reconnect_locked() -> dict[str, Any]:
         permission_wait=permission_wait,
         permission_register=perm_mod.broker.create,
         confirm_timeout=float(perm.get("confirm_timeout") or 180),
+        interaction_wait=interaction_wait,
+        interaction_register=perm_mod.interaction_broker.create,
         max_steps=max_steps,
     )
     return adapter.connection_status()
@@ -507,6 +572,59 @@ async def api_set_preferences(patch: dict):
         raise HTTPException(400, "仅支持 ui / persona 两类设置")
     config.save_config(allowed)
     return build_profile()
+
+
+# ---------- R19 用户画像（数字人文字层） ----------
+@app.get("/api/user-profile")
+async def api_get_user_profile():
+    """读取本地用户画像 + 当前注入对话的压缩提示。"""
+    data = persona_mod.load()
+    return {"profile": data, "prompt": persona_mod.to_prompt()}
+
+
+@app.post("/api/user-profile")
+async def api_set_user_profile(patch: dict):
+    """手工编辑画像：写入并锁定对应字段（自动提炼永不覆盖）。"""
+    if not isinstance(patch, dict) or not patch:
+        raise HTTPException(400, "请求体不能为空")
+    data = persona_mod.manual_update(patch)
+    return {"profile": data, "prompt": persona_mod.to_prompt()}
+
+
+@app.delete("/api/user-profile")
+async def api_reset_user_profile():
+    """清空画像（恢复默认），用于重置数字人设定。"""
+    data = persona_mod.save(persona_mod._default())
+    return {"profile": data, "prompt": ""}
+
+
+# ---------- R18 工作流模板 ----------
+@app.get("/api/workflows")
+async def api_list_workflows():
+    """列出内置 + 用户工作流模板（含启用状态与骨架步骤）。"""
+    return {"workflows": workflow_mod.discover()}
+
+
+@app.post("/api/workflows/{wid}/enabled")
+async def api_toggle_workflow(wid: str, body: dict):
+    """启用 / 禁用某个工作流模板。"""
+    if workflow_mod.get(wid) is None:
+        raise HTTPException(404, "工作流不存在")
+    enabled = bool(body.get("enabled", True))
+    return {"workflows": workflow_mod.set_enabled(wid, enabled)}
+
+
+@app.post("/api/workflows/import")
+async def api_import_workflow(body: dict):
+    """导入工作流模板 YAML 文本（前端 chooseFile + fsRead 后整段传入）。"""
+    text = str(body.get("text") or "")
+    if not text.strip():
+        raise HTTPException(400, "缺少模板内容")
+    try:
+        wf = workflow_mod.import_yaml(text, name_hint=str(body.get("name_hint") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"workflow": wf, "workflows": workflow_mod.discover()}
 
 
 # ---------- 运行环境 / 工作区 / 权限 ----------
@@ -827,7 +945,31 @@ async def api_permission_cancel(body: dict):
     if isinstance(ids, str):
         ids = [ids]
     cancelled = sum(1 for i in ids if perm_mod.broker.cancel(str(i)))
+    # R17：交互卡与权限确认共用同一套清场路径
+    cancelled += sum(1 for i in ids if perm_mod.interaction_broker.cancel(str(i)))
     return {"ok": True, "cancelled": cancelled}
+
+
+# ---------- R17 通用交互卡 ----------
+@app.get("/api/interaction/pending")
+async def api_interaction_pending():
+    """列出当前挂起的交互卡（页面刷新后恢复用）。"""
+    return {"pending": perm_mod.interaction_broker.pending_details()}
+
+
+@app.post("/api/interaction/decide")
+async def api_interaction_decide(body: dict):
+    """提交交互卡答复：choice 选项文本 / free_text 自由输入 / cancelled 取消。"""
+    rid = str(body.get("request_id") or "")
+    if not rid:
+        raise HTTPException(400, "缺少 request_id")
+    cancelled = bool(body.get("cancelled", False))
+    r = perm_mod.interaction_broker.decide(
+        rid, str(body.get("choice") or ""), body.get("free_text"), cancelled,
+    )
+    if r is None:
+        raise HTTPException(404, "交互请求不存在或已结束")
+    return {"ok": True, **r}
 
 
 @app.post("/api/permission/always/clear")
@@ -1507,6 +1649,19 @@ async def _review_run(question: str, answer: str, tool_log: list, task: dict | N
         return {"met": None, "summary": "复核模型调用失败，已跳过自动复核", "gaps": []}
 
 
+async def _review_bg(run_id: str, session_id: str, task_id: str,
+                     question: str, answer: str, tool_log: list, task: dict | None) -> None:
+    """F-44 后台复核：不阻塞 SSE 流收尾，结果落 run_events（event=review）。
+
+    轨迹视图与历史回放按 run_events 重建复核卡，刷新/重开会话仍可见。
+    """
+    try:
+        review = await _review_run(question, answer, tool_log, task)
+        db.add_run_event(run_id, session_id, task_id, "review", review)
+    except Exception as e:
+        print(f"[复核] 后台复核失败：{e}", flush=True)
+
+
 async def _distill_task_memory(task_id: str, question: str, answer: str,
                                tool_log: list[dict] | None = None) -> None:
     """R2：每轮成功对话后自动提炼「值得长期记住的信息」存入任务记忆。
@@ -1557,9 +1712,52 @@ async def _distill_task_memory(task_id: str, question: str, answer: str,
         print(f"[distill] 任务记忆提炼失败：{e.__class__.__name__}: {e}", flush=True)
 
 
+async def _distill_user_profile(question: str, answer: str) -> None:
+    """R19：每轮成功后后台提炼「跨任务稳定信号」，合并进本地用户画像。
+
+    只收长期特征（角色 / 长期偏好 / 语气风格）；单次任务的临时信息留在任务记忆里。
+    失败静默跳过；手工锁定的字段由 user_persona.merge_distilled 保证不被覆盖。
+    """
+    try:
+        if not _adapter:
+            return
+        current = persona_mod.load()
+        if not current.get("auto_distill", True):
+            return
+        known = []
+        for p in current.get("preferences") or []:
+            if isinstance(p, dict) and p.get("key"):
+                known.append(f"{p['key']}={p.get('value')}")
+        known_txt = "；".join(known[:15]) or "（暂无）"
+        prompt = (
+            "判断下面这轮对话是否暴露了【跨任务稳定】的用户特征：身份角色、长期偏好、语气风格。\n"
+            "只输出一个 JSON 对象，没有就输出 {\"none\":true}。结构：\n"
+            '{"identity":{"昵称":"","称呼我为":""},'
+            '"persona":{"语气人设":"","回复详略":"","口头禅":""},'
+            '"roles":[{"role":"","confidence":0.6,"evidence":["依据"]}],'
+            '"preferences":[{"key":"","value":""}],'
+            '"forbidden":["不希望的做法"]}\n'
+            "规则：只写本轮有证据的字段，没有把握就省略；不要把一次性任务内容当偏好；"
+            "不要编造；已知偏好（见下）重复的就不要再输出。\n\n"
+            f"已知偏好：{known_txt}\n\n"
+            f"用户：{question[:600]}\n助手：{answer[:1000]}"
+        )
+        r = await _adapter.chat(
+            [{"role": "system", "content": "你是用户画像提炼助手，只输出 JSON。"},
+             {"role": "user", "content": prompt}],
+            reasoning=ReasoningMode.OFF, max_tokens=400,
+        )
+        from .plan import _extract_json  # 复用同一套容错 JSON 提取
+        delta = _extract_json(r.content or "")
+        if not delta or delta.get("none"):
+            return
+        persona_mod.merge_distilled(delta)
+    except Exception as e:
+        print(f"[persona] 用户画像提炼失败：{e.__class__.__name__}: {e}", flush=True)
+
+
 # 后台任务强引用集：asyncio.create_task 只被事件循环弱引用，不持有会在执行中途被 GC
 _bg_tasks: set[asyncio.Task] = set()
-
 
 def spawn_bg(coro) -> None:
     """创建后台任务并持有强引用，完成自动出集。"""
@@ -1666,7 +1864,10 @@ async def api_delete_task(tid: str):
         raise HTTPException(404, "任务不存在")
     if len(tasks) <= 1:
         raise HTTPException(400, "至少保留一个任务")
-    db.delete_task(tid)
+    # 任务删除级联清理该任务的文档（行 + data/docs 文件），并同步清掉内存 IR 缓存
+    removed_docs = db.delete_task(tid)
+    for did in removed_docs:
+        _doc_registry.pop(did, None)
     return {"ok": True, "tasks": db.list_tasks()}
 
 
@@ -1734,11 +1935,19 @@ async def api_plan_create(body: dict):
             if req and req not in goal:
                 goal = f"{goal}\n任务需求描述：{req}" if goal else req
         with workspace_mod.workspace_scope(workspace_mod.task_workspace(task)):
+            # R18：支持 workflow_id（模板名或 id）直接按模板骨架规划
+            wf = None
+            wf_ref = str(body.get("workflow_id") or "").strip()
+            if wf_ref:
+                wf = workflow_mod.get(wf_ref)
+                if wf is None:
+                    raise HTTPException(404, f"工作流「{wf_ref}」不存在")
             v = await plan_manager.create(
                 goal,
                 str(body.get("session_id") or ""),
                 task_id,
                 _adapter,
+                workflow=wf,
             )
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -1852,13 +2061,13 @@ async def api_plan_execute(plan_id: str):
                         p_done = ev.get("status") == "done"
                         p_summary = str(ev.get("summary") or "")
                     yield pack(ev)
-            # F-44：计划执行完成后自动复核是否满足用户要求
+            # F-44：计划执行完成后自动复核转入后台，结果落 run_events，
+            # 不再阻塞计划执行流的收尾（[DONE] 立即下发）。
             p_task = db.get_task(str(current.get("task_id") or "")) if current.get("task_id") else None
             if p_task and p_done and p_summary:
-                yield pack({"event": "notice", "text": "计划执行完毕，正在复核是否满足用户要求…"})
                 p_req = str((p_task.get("meta") or {}).get("requirement") or p_goal or p_task.get("goal") or "")
-                review = await _review_run(p_req or p_goal, p_summary, p_tool_log, p_task)
-                yield pack({"event": "review", **review})
+                spawn_bg(_review_bg(ctx.run_id, ctx.session_id, ctx.task_id,
+                                    p_req or p_goal, p_summary, p_tool_log, p_task))
         except ValueError as e:
             completed = True
             yield pack({"event": "error", "text": f"计划执行失败：{e}"})
@@ -2079,7 +2288,14 @@ async def api_chat(body: dict):
         _release_session_lock(session_id)
         raise
 
+    released = False
+
     def release() -> None:
+        # 幂等：异常路径与 producer 收尾可能都会调用，重复释放会把锁记数扣穿。
+        nonlocal released
+        if released:
+            return
+        released = True
         _active_runs.pop(ctx.run_id, None)
         _release_session_lock(session_id)
 
@@ -2248,6 +2464,12 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
                     + "\n".join(f"- {x}" for x in mentions),
         ))
 
+    # R19 用户画像注入：跨任务稳定特征压缩成一段 system 提示，影响称呼/详略/技术默认值。
+    # 画像为空时不注入，避免给小模型塞无用上下文。
+    persona_prompt = persona_mod.to_prompt()
+    if persona_prompt:
+        history.append(ChatMessage(role="system", content=persona_prompt))
+
     # 多模态：图片附件（data:image/... base64）仅在模型画像支持视觉时送入 image_url 段；
     # 纯文本模型不静默丢弃，而是明确提示用户切换模型或启用 OCR。
     raw_images = body.get("images") or []
@@ -2277,6 +2499,16 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
 
     db.add_message(session_id, "user", question)
 
+    def pack(obj: dict) -> str:
+        """序列化一条 SSE 事件并落库。放在 sse_stream 外层：producer 的异常分支也要用。"""
+        try:
+            db.add_run_event(ctx.run_id, ctx.session_id, ctx.task_id,
+                             str(obj.get("event") or "message"),
+                             {k: v for k, v in obj.items() if k != "event"})
+        except Exception:
+            pass  # 日志故障不能中断正在执行的模型/工具。
+        return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
     async def sse_stream():
         nonlocal tools
         full_content = ""
@@ -2285,15 +2517,6 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
         event_count = 0
         had_error = False
         real_usage: dict = {}
-
-        def pack(obj: dict) -> str:
-            try:
-                db.add_run_event(ctx.run_id, ctx.session_id, ctx.task_id,
-                                 str(obj.get("event") or "message"),
-                                 {k: v for k, v in obj.items() if k != "event"})
-            except Exception:
-                pass  # 日志故障不能中断正在执行的模型/工具。
-            return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
         yield pack({"event": "start", "session_id": session_id, "run_id": ctx.run_id,
                     "mode": _adapter.mode.value, "reasoning": _adapter.reasoning_setting})
@@ -2312,20 +2535,35 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
             from .plan import plan_manager
             tmeta = task.get("meta") or {}
             has_req = str(tmeta.get("requirement") or "").strip()
+            # R18 工作流唤醒：显式 workflow_id > `/工作流 名称` 前缀 > trigger_keywords 命中。
+            wf = None
+            explicit_wid = str(body.get("workflow_id") or "").strip()
+            wf_question = question or ""
+            if not explicit_wid:
+                m = re.match(r"^/工作流\s*(\S+)", wf_question)
+                if m:
+                    explicit_wid = m.group(1)
+                    wf_question = wf_question[m.end():].strip() or wf_question
+            if explicit_wid:
+                wf = workflow_mod.get(explicit_wid)
+            elif has_req:
+                # 关键词自动命中仅在任务有显式需求时生效，避免普通聊天被"修复""报错"
+                # 这类高频词劫持成计划审批。显式 /工作流 或 workflow_id 不受此限。
+                wf = workflow_mod.match(wf_question)
             recent_plans = db.list_plans(task_id, limit=5) if task_id else []
             active_plan = next(
                 (p for p in recent_plans
                  if p.get("status") in ("awaiting_approval", "approved", "building")),
                 None,
             )
-            if has_req and active_plan is None:
-                goal_for_plan = has_req
+            if (has_req or wf is not None) and active_plan is None:
+                goal_for_plan = has_req or wf_question or (wf.get("name") if wf else "")
                 if question and question not in goal_for_plan:
-                    goal_for_plan = f"{question}\n任务需求描述：{has_req}"
+                    goal_for_plan = f"{question}\n任务需求描述：{has_req}" if has_req else question
                 try:
                     with workspace_mod.workspace_scope(workspace_path):
                         plan_view = await plan_manager.create(
-                            goal_for_plan, session_id, task_id, _adapter,
+                            goal_for_plan, session_id, task_id, _adapter, workflow=wf,
                         )
                 except Exception as e:
                     yield pack({"event": "error",
@@ -2333,8 +2571,10 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
                     yield "data: [DONE]\n\n"
                     return
                 # 完整计划推给前端审批卡：human_readable 已经拼好目标/步骤/风险。
-                yield pack({"event": "plan_generated", "plan": plan_view,
-                            "text": "已为该任务生成一份计划，请审批后再执行。"})
+                text = "已为该任务生成一份计划，请审批后再执行。"
+                if plan_view.get("workflow_id"):
+                    text = f"已按工作流「{plan_view['workflow_id']}」生成计划，请审批后再执行。"
+                yield pack({"event": "plan_generated", "plan": plan_view, "text": text})
                 yield "data: [DONE]\n\n"
                 return
             elif active_plan is not None and active_plan.get("status") == "awaiting_approval":
@@ -2506,12 +2746,13 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
             # R2 任务记忆自动提炼：后台执行，不阻塞 [DONE]
             if task:
                 spawn_bg(_distill_task_memory(task_id, question, full_content, tool_log))
-        # F-44 任务完成复核：本轮实际动手（有工具调用）且正常结束时，
-        # 自动对照用户要求检查执行结果；复核结论作为 review 事件随流下发并落 run_events。
+            # R19 用户画像自动提炼（跨任务稳定信号）：与任务记忆并列，后台执行
+            spawn_bg(_distill_user_profile(question, full_content))
+        # F-44 任务完成复核：本轮实际动手（有工具调用）且正常结束时转入后台执行，
+        # 不再阻塞 [DONE]；结果落 run_events，轨迹视图与历史回放仍可见。
         if task and full_content and not had_error and tool_log:
-            yield pack({"event": "notice", "text": "执行完毕，正在复核是否满足用户要求…"})
-            review = await _review_run(question, full_content, tool_log, task)
-            yield pack({"event": "review", **review})
+            spawn_bg(_review_bg(ctx.run_id, session_id, str(task_id), question,
+                                full_content, tool_log, task))
         # 先取 AgentLoop 实测 breakdown 快照，再调 usage（usage 内部会重新 measure，顺序不能反）
         run_guard = ctx.guard or _agent.guard
         real_budget = (
@@ -2542,9 +2783,9 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
         yield "data: [DONE]\n\n"
 
     # 生产者-消费者：任务运行放在独立 asyncio.Task 中，客户端断开（崩溃恢复/重载）
-    # 不再取消运行——任务在后台继续跑完并照常写库，事件无人消费则自然丢弃。
+    # 不再取消运行——任务在后台继续跑完并照常写库；事件无人消费时只在内存里丢，不堆积。
     producer_done = asyncio.Event()
-    queue: asyncio.Queue = asyncio.Queue()
+    events = SseEventQueue()
     completed = False
 
     async def producer():
@@ -2554,16 +2795,18 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
                 async for chunk in sse_stream():
                     if chunk == "data: [DONE]\n\n":
                         completed = True
-                    queue.put_nowait(chunk)
+                    events.put(chunk)
         except asyncio.CancelledError:
             _cancel_run_context(ctx)  # 显式取消（停止按钮等）才走这里
         except Exception as e:
             try:
-                queue.put_nowait(pack({"event": "error", "text": f"运行异常：{type(e).__name__}: {e}"}))
+                events.put(pack({"event": "error", "text": f"运行异常：{type(e).__name__}: {e}"}))
             except Exception:
                 pass  # 事件投递失败不影响收尾
         finally:
-            queue.put_nowait(None)  # 结束哨兵
+            events.finish()  # 结束哨兵
+            # 会话锁必须保留到运行真正结束：断开连接后运行仍在跑，
+            # 提前释放会让同一会话被两条运行同时写入。
             release()
 
     producer_task = asyncio.create_task(producer())
@@ -2571,15 +2814,15 @@ async def _prepare_chat(body: dict, session_id: str, question: str, ctx: RunCont
     async def scoped_stream():
         try:
             while True:
-                chunk = await queue.get()
+                chunk = await events.get()
                 if chunk is None:
                     producer_done.set()
                     break
                 yield chunk
         finally:
             if not producer_task.done():
-                # 客户端断开：不取消，任务转后台继续跑完（结果照常入库）
-                pass
+                # 客户端断开：不取消运行（结果照常入库），但停止把事件堆进内存
+                events.close_consumer()
 
     return StreamingResponse(scoped_stream(), media_type="text/event-stream")
 

@@ -268,15 +268,21 @@ class ModelAdapter:
         payload = self._build_payload(messages, tools, False, reasoning, **kwargs)
         async with httpx.AsyncClient(timeout=self.http_timeout) as client:
             resp = None
-            for attempt in (1, 2):
-                resp = await client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers=self._request_headers(content_type=True),
-                    json=payload,
-                )
-                # 429（免费额度限流/暂不可用）自动退避重试一次，缓解偶发限流误报
-                if resp.status_code == 429 and attempt == 1:
-                    await asyncio.sleep(3.0)
+            # 429/5xx/网络异常指数退避重试（3s → 8s，共两次重试），缓解偶发限流误报
+            for attempt in (1, 2, 3):
+                try:
+                    resp = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=self._request_headers(content_type=True),
+                        json=payload,
+                    )
+                except httpx.TransportError:
+                    if attempt >= 3:
+                        raise
+                    await asyncio.sleep(min(3.0 * (2 ** (attempt - 1)), 12.0))
+                    continue
+                if resp.status_code in (429, 502, 503, 504) and attempt < 3:
+                    await asyncio.sleep(min(3.0 * (2 ** (attempt - 1)), 12.0))
                     continue
                 break
             self._raise_with_detail(resp)
@@ -360,17 +366,17 @@ class ModelAdapter:
         """SSE 流式输出。每个 chunk 为 {"content":..., "reasoning":..., "tool_calls":...}。"""
         payload = self._build_payload(messages, tools, True, reasoning, **kwargs)
         async with httpx.AsyncClient(timeout=self.http_timeout) as client:
-            for attempt in (1, 2):
+            # 429/5xx 指数退避重试（3s → 8s，共两次重试；与 chat() 一致）
+            for attempt in (1, 2, 3):
                 async with client.stream(
                     "POST",
                     f"{self.base_url}/chat/completions",
                     headers=self._request_headers(content_type=True),
                     json=payload,
                 ) as resp:
-                    # 429 自动退避重试一次（与 chat() 一致）
-                    if resp.status_code == 429 and attempt == 1:
+                    if resp.status_code in (429, 502, 503, 504) and attempt < 3:
                         await resp.aread()
-                        await asyncio.sleep(3.0)
+                        await asyncio.sleep(min(3.0 * (2 ** (attempt - 1)), 12.0))
                         continue
                     if resp.status_code >= 400:
                         await resp.aread()

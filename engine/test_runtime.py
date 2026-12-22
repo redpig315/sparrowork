@@ -69,6 +69,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp.name)
         for target, attribute, new_value in (
             (config, "SPILLS_DIR", self.root / "spills"),
+            (config, "CONFIG_PATH", self.root / "config.json"),
             (db, "DB_PATH", self.root / "agent.db"),
         ):
             patcher = patch.object(target, attribute, new_value)
@@ -593,6 +594,156 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             _, result = await asyncio.wait_for(task, 2)
         self.assertEqual(seen["timeout"], 2.5)
         self.assertEqual(result.code, "run_cancelled")
+
+
+class UpgradeTests(unittest.IsolatedAsyncioTestCase):
+    """R17 交互卡 / R18 工作流模板 / R19 用户画像回归。"""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        for target, attribute, new_value in (
+            (config, "SPILLS_DIR", self.root / "spills"),
+            (config, "CONFIG_PATH", self.root / "config.json"),
+            (db, "DB_PATH", self.root / "agent.db"),
+        ):
+            patcher = patch.object(target, attribute, new_value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        db.init_db()
+
+    def guard(self) -> ContextGuard:
+        return ContextGuard(
+            ModelProfile("test-model", context_window=32768),
+            ContextMode.LARGE,
+            calibration_path=str(self.root / "calibration.json"),
+        )
+
+    # ---------- R17 交互卡 ----------
+    async def _drive_ask_user(self, decision: str, cancelled: bool = False):
+        from . import permission as perm_mod
+        perm_mod.interaction_broker._pending.clear()
+        adapter = ScriptedAdapter([
+            response(calls=[tool_call("ask_user", {
+                "question": "采用知识库内容 A 还是自定义 B？",
+                "options": ["A", "B"], "allow_input": True, "context": "原文片段…",
+            })]),
+            response(content="收到，继续。"),
+        ])
+        loop = AgentLoop(
+            adapter, self.guard(), max_steps=4,
+            interaction_wait=perm_mod.interaction_broker.wait,
+            interaction_register=perm_mod.interaction_broker.create,
+        )
+        events = []
+
+        async def run():
+            async for ev in loop.run("帮我填表", []):
+                events.append(ev)
+
+        task = asyncio.create_task(run())
+        for _ in range(200):
+            if perm_mod.interaction_broker._pending:
+                break
+            await asyncio.sleep(0.01)
+        pending = list(perm_mod.interaction_broker._pending)
+        self.assertTrue(pending, "ask_user 应当挂起等待答复")
+        perm_mod.interaction_broker.decide(pending[0], decision, None, cancelled)
+        await asyncio.wait_for(task, 5)
+        return events
+
+    async def test_ask_user_returns_user_choice(self) -> None:
+        events = await self._drive_ask_user("A")
+        types = [e.type for e in events]
+        self.assertIn("interaction_request", types)
+        ends = [e for e in events if e.type == "tool_end" and e.data.get("name") == "ask_user"]
+        self.assertTrue(ends)
+        self.assertTrue(ends[-1].data.get("ok"))
+        self.assertIn('"choice": "A"', ends[-1].data.get("content", ""))
+        # 交互卡事件必须带完整问题与选项
+        req = next(e for e in events if e.type == "interaction_request")
+        self.assertEqual(req.data.get("options"), ["A", "B"])
+        self.assertEqual(req.data.get("context"), "原文片段…")
+
+    async def test_ask_user_cancel_returns_cancelled(self) -> None:
+        events = await self._drive_ask_user("", cancelled=True)
+        ends = [e for e in events if e.type == "tool_end" and e.data.get("name") == "ask_user"]
+        self.assertTrue(ends)
+        self.assertFalse(ends[-1].data.get("ok"))
+        self.assertIn("cancelled", ends[-1].data.get("content", ""))
+        # 取消后模型仍能继续（不抛错）
+        self.assertEqual([e.type for e in events].count("interaction_request"), 1)
+
+    # ---------- R18 工作流模板 ----------
+    async def test_workflow_discover_and_plan_whitelist(self) -> None:
+        from . import workflows as wf_mod
+        from .plan import _filter_tools, _normalize_plan
+        wdir = self.root / "wf"
+        wdir.mkdir()
+        (wdir / "demo.yaml").write_text(
+            "name: 演示\n"
+            "trigger_keywords: ['演示']\n"
+            "steps_hint:\n"
+            "  - title: 读文件\n    action: 读取目标\n    tools: [read]\n"
+            "  - title: 写文件\n    action: 写入目标\n    tools: [edit, bash]\n"
+            "tools_whitelist: [read, edit]\n",
+            encoding="utf-8",
+        )
+        patcher = patch.object(wf_mod, "BUILTIN_DIR", wdir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        items = wf_mod.discover()
+        self.assertEqual(items[0]["name"], "演示")
+        self.assertIsNotNone(wf_mod.match("帮我做个演示"))
+        # 模板白名单作为强约束：bash 被剔除
+        self.assertEqual(_filter_tools(["read", "edit", "bash"], {"read", "edit"}), ["read", "edit"])
+        plan = _normalize_plan("目标", {"steps": [
+            {"title": "a", "action": "读", "tools": ["read", "bash"]},
+            {"title": "b", "action": "写", "tools": ["edit"]},
+        ]}, "", strict=True, tool_whitelist={"read", "edit"}, workflow_id="demo")
+        self.assertEqual(plan["workflow_id"], "demo")
+        self.assertEqual(plan["steps"][0]["tools"], ["read"])
+
+    # ---------- R19 用户画像 ----------
+    async def test_user_persona_manual_lock_and_conflict_threshold(self) -> None:
+        from . import user_persona as up
+        patcher = patch.object(up, "PROFILE_PATH", self.root / "profile" / "user_profile.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        # 手工锁定后自动提炼不覆盖
+        up.manual_update({"identity": {"称呼我为": "张工"}})
+        up.merge_distilled({"identity": {"称呼我为": "老王"}})
+        self.assertEqual(up.load()["identity"]["称呼我为"], "张工")
+        self.assertIn("identity.称呼我为", up.load()["manual_fields"])
+
+        # 偏好冲突：累计到阈值才替换
+        up.merge_distilled({"preferences": [{"key": "代码风格", "value": "简洁"}]})
+        self.assertEqual(up.load()["preferences"][0]["count"], 1)
+        for _ in range(2):
+            up.merge_distilled({"preferences": [{"key": "代码风格", "value": "详细"}]})
+        self.assertEqual(up.load()["preferences"][0]["value"], "简洁")  # 未达阈值
+        up.merge_distilled({"preferences": [{"key": "代码风格", "value": "详细"}]})
+        item = up.load()["preferences"][0]
+        self.assertEqual(item["value"], "详细")
+        self.assertEqual(item["count"], 1)
+
+        # 关闭自动提炼后不再写入
+        up.manual_update({"auto_distill": False})
+        up.merge_distilled({"roles": [{"role": "银行开发者"}]})
+        self.assertFalse(up.load()["roles"])
+
+        # 注入提示随画像变化
+        up.manual_update({"auto_distill": True})
+        self.assertIn("张工", up.to_prompt())
+
+    async def test_user_persona_empty_not_injected(self) -> None:
+        from . import user_persona as up
+        patcher = patch.object(up, "PROFILE_PATH", self.root / "profile" / "user_profile.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertEqual(up.to_prompt(), "")
 
 
 if __name__ == "__main__":

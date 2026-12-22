@@ -255,8 +255,11 @@ def update_task(task_id: str, **fields) -> None:
                      (*fields.values(), task_id))
 
 
-def delete_task(task_id: str) -> None:
-    """删除任务及其下所有会话与消息（级联），并清理计划、记忆、运行事件与归档。"""
+def delete_task(task_id: str) -> list[str]:
+    """删除任务及其下所有会话与消息（级联），并清理计划、记忆、运行事件、文档与归档。
+
+    返回被删除的文档 ID，供调用方清理内存中的 IR 缓存。
+    """
     with connect() as conn:
         sids = [r["id"] for r in conn.execute("SELECT id FROM sessions WHERE task_id=?", (task_id,)).fetchall()]
         for sid in sids:
@@ -267,7 +270,12 @@ def delete_task(task_id: str) -> None:
         conn.execute("DELETE FROM sessions WHERE task_id=?", (task_id,))
         conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
         conn.execute("DELETE FROM task_memories WHERE task_id=?", (task_id,))
+        # 文档以任务为维度存放：任务删除后这些文档不再可达，行与磁盘文件一并清理
+        docs = conn.execute("SELECT id, source, ir_path FROM documents WHERE task_id=?", (task_id,)).fetchall()
+        conn.execute("DELETE FROM documents WHERE task_id=?", (task_id,))
     _purge_run_dirs(run_ids)
+    _purge_doc_files([(r["source"], r["ir_path"]) for r in docs])
+    return [r["id"] for r in docs]
 
 
 # ---------- 运行事件 / 大输出归档 ----------
@@ -469,6 +477,18 @@ def _purge_run_dirs(run_ids: list[str]) -> None:
     from ..config import SPILLS_DIR
     for rid in run_ids:
         shutil.rmtree(SPILLS_DIR / rid, ignore_errors=True)
+
+
+def _purge_doc_files(doc_files: list[tuple[str, str]]) -> None:
+    """删除文档原文与解析后的 IR 文件（任务删除时避免留下孤儿文件）。"""
+    for source, ir_path in doc_files:
+        for p in (source, ir_path):
+            if not p:
+                continue
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def add_message(session_id: str, role: str, content: str,

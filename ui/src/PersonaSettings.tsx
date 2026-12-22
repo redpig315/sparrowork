@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from './api'
+import UserProfileSettings from './UserProfileSettings'
 import type { CountItem, PersonaInfo, PreferencesResponse } from './types'
 
 interface Props {
@@ -197,6 +198,9 @@ export default function PersonaSettings({ data, onRefresh, onSaved }: Props) {
           ))}
         </div>
       </section>
+
+      {/* R19 用户画像：跨任务自动提炼 + 手工锁定 */}
+      <UserProfileSettings onSaved={onSaved} />
 
       <div className="panel-foot">
         {msg && <span className={`set-msg ${msg.includes('失败') ? 'err' : ''}`}>{msg}</span>}

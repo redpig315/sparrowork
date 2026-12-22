@@ -707,6 +707,40 @@ def try_native_file_op(command: str, cwd: str) -> tuple[list[str], bool, dict] |
         return None
 
     meta = {"shell": "native", "op": op, "cwd": cwd}
+
+    # 路径 jail：与 write/edit 的 _safe_path 同一规则（full_access 预设外仅限工作区）。
+    # 原生快速通道在引擎进程内直接执行，若不加校验，`bash rm -rf D:\...` 会以引擎
+    # 权限删除工作区外任意目录且完全绕过沙箱与 shell 拦截，必须先校验后执行。
+    preset = str((config.load_config().get("permission") or {}).get("preset") or "workspace_write")
+    if preset != "full_access":
+        ws = config.get_workspace_dir().resolve()
+        checked: list[Path] = []
+        if op in ("rm",):
+            checked.extend(h for a in args for h in _expand_arg(a, cwd))
+        elif op in ("cp", "mv"):
+            for a in args[:-1]:
+                checked.extend(_expand_arg(a, cwd))
+            dst0 = _expand_arg(args[-1], cwd)
+            checked.append(dst0[0] if dst0 else Path(cwd) / args[-1])
+        else:  # mkdir / touch：目标是待创建路径，无需展开
+            for a in args:
+                checked.append(Path(cwd) / a if not Path(a).is_absolute() else Path(a))
+        offenders: list[str] = []
+        for tp in checked:
+            rp = tp.resolve()
+            if ws not in rp.parents and rp != ws:
+                offenders.append(str(rp))
+        if offenders:
+            return (
+                ["安全拦截：native 文件操作仅允许工作区内路径，以下路径越界已拒绝执行：",
+                 *offenders,
+                 f"当前工作区：{ws}",
+                 "如确需操作工作区外路径，请在设置中心切换为完全访问预设；"
+                 "或改用受沙箱管控的 shell 命令（仍会经审批）。"],
+                False,
+                {**meta, "code": 1, "jail_blocked": offenders},
+            )
+
     lines: list[str] = []
     ok = True
     try:
@@ -850,9 +884,15 @@ def tool_bash(command: str, timeout: float = 60,
     meta = {**meta, "cwd": cwd}
     t0 = time.monotonic()
     timeout = max(0.1, float(timeout))
-    from ..sandbox import SandboxSession, try_spawn_restricted
+    from ..sandbox import SandboxSession, resume_suspended_process, try_spawn_restricted
     sb = SandboxSession()
     sb.start()
+    # fail-closed：沙箱已启用但 Job Object 初始化失败时拒绝执行，
+    # 不再降级为无沙箱裸跑（沙箱是 rm/cp 等命令的主要破坏力防线）。
+    if sb.enabled and sb.job is None and sb.error:
+        return ToolResult(f"沙箱初始化失败，已拒绝执行（fail-closed）：{sb.error}",
+                          ok=False, code="sandbox_init_failed",
+                          meta={**meta, "code": -1, **sb.meta()})
 
     def finish(output: str, code: int, extra: str = "",
                code_name: str = "") -> ToolResult:
@@ -877,7 +917,14 @@ def tool_bash(command: str, timeout: float = 60,
     child, rt_notice = try_spawn_restricted(cmd, cwd)
     if child is not None:
         meta = {**meta, "restricted_token": rt_notice}
-        sb.attach_handle(child.hProcess)
+        # fail-closed：受限令牌子进程以挂起态创建，挂 Job 失败则直接终止不放行
+        if not sb.attach_handle(child.hProcess):
+            child.kill()
+            child.close()
+            sb.close()
+            return ToolResult(f"沙箱挂接失败，已拒绝执行（fail-closed）：{sb.error}",
+                              ok=False, code="sandbox_attach_failed",
+                              meta={**meta, "code": -1, **sb.meta()})
         child.resume()
         lines: list[str] = []
         deadline = time.monotonic() + timeout
@@ -916,11 +963,31 @@ def tool_bash(command: str, timeout: float = 60,
         meta = {**meta, "restricted_token_fallback": rt_notice}
     proc: subprocess.Popen | None = None
     try:
+        # fail-closed 排序：沙箱启用时用 CREATE_SUSPENDED 启动，挂 Job 成功后才放行；
+        # 挂接失败立即终止进程，杜绝"先启动再挂、挂失败照样执行"的窗口。
+        spawn_kwargs = dict(_SUBPROCESS_FLAGS)
+        suspended = False
+        if os.name == "nt" and sb.job is not None:
+            spawn_kwargs["creationflags"] = spawn_kwargs.get("creationflags", 0) | 0x4  # CREATE_SUSPENDED
+            suspended = True
         proc = subprocess.Popen(
             cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="ignore", **_SUBPROCESS_FLAGS,
+            text=True, encoding="utf-8", errors="ignore", **spawn_kwargs,
         )
-        sb.attach(proc.pid)
+        if suspended:
+            if not sb.attach(proc.pid):
+                proc.kill()
+                proc.wait(timeout=2)
+                return finish("", -1, f"沙箱挂接失败，已拒绝执行（fail-closed）：{sb.error}",
+                              code_name="sandbox_attach_failed")
+            if not resume_suspended_process(proc.pid):
+                sb.terminate()
+                proc.kill()
+                proc.wait(timeout=2)
+                return finish("", -1, "沙箱放行失败（无法恢复挂起进程），已拒绝执行（fail-closed）",
+                              code_name="sandbox_attach_failed")
+        else:
+            sb.attach(proc.pid)
         deadline = time.monotonic() + timeout
         reason = ""
         out = ""
@@ -1023,6 +1090,13 @@ async def stream_bash(command: str, timeout: float = 60,
 
     if meta.get("translated"):
         yield ("line", f"[已自动翻译为 PowerShell] {meta['translated']}")
+    if sb.enabled and sb.job is None and sb.error:
+        # fail-closed：沙箱初始化失败拒绝执行，不降级裸跑
+        yield ("line", f"沙箱初始化失败，已拒绝执行（fail-closed）：{sb.error}")
+        yield ("end", ToolResult(f"沙箱初始化失败，已拒绝执行（fail-closed）：{sb.error}",
+                                 ok=False, code="sandbox_init_failed",
+                                 meta={**meta, "code": -1, **sb.meta()}))
+        return
     if sb.error:
         yield ("line", f"[沙箱降级] {sb.error}")
     if cancelled():
@@ -1031,11 +1105,20 @@ async def stream_bash(command: str, timeout: float = 60,
         return
 
     loop = asyncio.get_running_loop()
-    from ..sandbox import try_spawn_restricted
+    from ..sandbox import resume_suspended_process, try_spawn_restricted
     child, rt_notice = try_spawn_restricted(cmd, cwd)
     if child is not None:
         meta = {**meta, "restricted_token": rt_notice}
-        sb.attach_handle(child.hProcess)
+        # fail-closed：受限令牌子进程以挂起态创建，挂 Job 失败则直接终止不放行
+        if not sb.attach_handle(child.hProcess):
+            child.kill()
+            child.close()
+            sb.close()
+            yield ("line", f"沙箱挂接失败，已拒绝执行（fail-closed）：{sb.error}")
+            yield ("end", ToolResult(f"沙箱挂接失败，已拒绝执行（fail-closed）：{sb.error}",
+                                     ok=False, code="sandbox_attach_failed",
+                                     meta={**meta, "code": -1, **sb.meta()}))
+            return
         child.resume()
         yield ("line", f"[受限令牌沙箱] {rt_notice}（Job Object：{'已挂接' if sb.assigned else '未挂接'}）")
         lines: list[str] = []
@@ -1080,12 +1163,36 @@ async def stream_bash(command: str, timeout: float = 60,
         yield ("line", f"[受限令牌降级] {rt_notice}")
 
     try:
+        # fail-closed 排序（与 tool_bash 同步路径一致）：挂起态启动 → 挂 Job → 放行
+        spawn_flags = 0x08000000  # CREATE_NO_WINDOW
+        suspended = bool(os.name == "nt" and sb.job is not None)
+        if suspended:
+            spawn_flags |= 0x4  # CREATE_SUSPENDED
         proc = await asyncio.create_subprocess_exec(
             *cmd, cwd=cwd, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            **({"creationflags": 0x08000000} if os.name == "nt" else {}),  # CREATE_NO_WINDOW
+            **({"creationflags": spawn_flags} if os.name == "nt" else {}),
         )
-        sb.attach(proc.pid)
+        if suspended:
+            if not sb.attach(proc.pid):
+                proc.kill()
+                await asyncio.gather(proc.wait(), return_exceptions=True)
+                yield ("line", f"沙箱挂接失败，已拒绝执行（fail-closed）：{sb.error}")
+                yield ("end", ToolResult(f"沙箱挂接失败，已拒绝执行（fail-closed）：{sb.error}",
+                                         ok=False, code="sandbox_attach_failed",
+                                         meta={**meta, "code": -1, **sb.meta()}))
+                return
+            if not await asyncio.to_thread(resume_suspended_process, proc.pid):
+                sb.terminate()
+                proc.kill()
+                await asyncio.gather(proc.wait(), return_exceptions=True)
+                yield ("line", "沙箱放行失败（无法恢复挂起进程），已拒绝执行（fail-closed）")
+                yield ("end", ToolResult("沙箱放行失败（无法恢复挂起进程），已拒绝执行（fail-closed）",
+                                         ok=False, code="sandbox_attach_failed",
+                                         meta={**meta, "code": -1, **sb.meta()}))
+                return
+        else:
+            sb.attach(proc.pid)
     except (NotImplementedError, RuntimeError, OSError):
         sb.close()
         # 某些事件循环不支持异步子进程；同步线程用独立事件轮询取消，
@@ -1218,6 +1325,12 @@ def tool_display(name: str, args: dict) -> dict:
     elif name == "system_info":
         cmd = "system_info"
         title = "查看运行环境"
+    elif name == "ask_user":
+        cmd = f"询问用户：{str(args.get('question', ''))[:60]}"
+        title = "向用户提问"
+        opts = args.get("options") or []
+        if isinstance(opts, list) and opts:
+            detail = "选项：" + " / ".join(str(o)[:20] for o in opts[:6])
     else:
         cmd = f"{name} " + " ".join(f"{k}={v}" for k, v in list(args.items())[:4])
         title = f"调用工具 {name}"
@@ -1371,6 +1484,27 @@ def tool_doc_search(doc_id: str, keyword: str = "", top_k: int = 5, registry: di
         c = b.content if len(b.content) <= 1000 else b.content[:1000] + "…（本块已截断）"
         parts.append(f"[{b.ref}] {c}")
     return ToolResult("\n\n".join(parts), meta={"doc_id": doc_id, "hits": len(blocks)})
+
+
+@register("ask_user", "向用户提问并等待答复（交互卡）。当需要用户做选择、确认是否采用某段内容、或补充无法从上下文推断的信息时使用。会把问题与选项展示在界面上，模型暂停直到用户答复。风险低，无需权限审批。", {
+    "type": "object",
+    "properties": {
+        "question": {"type": "string", "description": "要问用户的问题（简洁明确）"},
+        "options": {"type": "array", "items": {"type": "string"},
+                    "description": "预设选项文本（可为空数组 = 纯自由输入）"},
+        "allow_input": {"type": "boolean", "description": "是否允许用户自由输入（默认 true）"},
+        "context": {"type": "string", "description": "展示给用户的依据/原文片段（如知识库命中内容）"},
+    },
+    "required": ["question"],
+}, risk="low")
+def tool_ask_user(question: str, options: list | None = None,
+                  allow_input: bool = True, context: str = "") -> ToolResult:
+    """占位实现：真正的挂起-回传在 AgentLoop 内处理（需要 await 用户答复）。
+
+    直接调用本函数说明运行环境没有交互通道，此时应明确告知模型不要假装问过用户。
+    """
+    return ToolResult("当前运行环境没有交互通道，ask_user 不可用；请直接给出你的方案。",
+                      ok=False, code="interaction_unavailable")
 
 
 def get_tool_schemas(names: list[str] | None = None) -> list[dict]:

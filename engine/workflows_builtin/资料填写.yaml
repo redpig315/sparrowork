@@ -1,0 +1,18 @@
+name: 资料填写
+description: 从知识库检索内容辅助填写文档字段，逐字段确认后写入
+trigger_keywords: ["填写", "填表", "资料填写"]
+steps_hint:
+  - title: 识别待填字段
+    action: 读取目标文档，列出所有待填字段清单（只读，不修改文件）
+    tools: [read, list_dir]
+  - title: 知识库检索
+    action: 逐字段用检索工具查找知识库中的对应内容，记录命中的原文片段
+    tools: [read, grep, doc_search]
+  - title: 用户确认
+    action: 对每个字段用 ask_user 展示命中的原文片段询问是否采用；未命中则给出预设选项与输入框让用户选择
+    tools: [ask_user]
+  - title: 写入与汇总
+    action: 按用户选择逐字段写入目标文档，完成后汇总每个字段的填法与来源
+    tools: [read, edit, write, ask_user]
+tools_whitelist: [read, list_dir, edit, write, grep, doc_search, ask_user]
+risk: medium

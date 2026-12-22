@@ -1,0 +1,21 @@
+name: 代码修复
+description: 定位问题 → 最小复现 → 修复 → 自测 → 汇报 diff 摘要
+trigger_keywords: ["修复", "修 bug", "代码修复", "报错"]
+steps_hint:
+  - title: 定位问题
+    action: 读取相关文件与报错信息，定位出问题的文件、函数与行号（只读）
+    tools: [read, grep, glob, list_dir]
+  - title: 最小复现
+    action: 用最小命令或测试复现问题，记录实际输出
+    tools: [bash]
+  - title: 实施修复
+    action: 用最小改动修复问题，只改必要的代码行
+    tools: [read, edit, write]
+  - title: 自测验证
+    action: 运行复现命令或相关测试，确认问题已解决且未引入新错误
+    tools: [bash, read]
+  - title: 汇报改动
+    action: 汇总修改了哪些文件、每处改动的理由与验证结果
+    tools: [read, grep]
+tools_whitelist: [read, grep, glob, list_dir, edit, write, bash, ask_user]
+risk: medium

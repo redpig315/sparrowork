@@ -96,7 +96,7 @@ DEFAULTS: dict[str, Any] = {
         "font_scale": 100,          # 90 - 120 (%)
         "density": "comfortable",   # compact | comfortable | spacious
         "sidebar_width": 248,
-        "inspector_width": 288,
+        "panel_width": 400,         # 右侧产物面板宽度（可拖动改宽，持久化）
         "send_with": "enter",       # enter | ctrl_enter
         "show_budget": True,
     },

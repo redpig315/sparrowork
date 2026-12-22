@@ -56,6 +56,9 @@ hiddenimports = [
 datas = [
     (str(ROOT / "skills"), "skills"),
     (str(ROOT / "ui" / "dist"), "ui/dist"),
+    # R18 内置工作流模板：workflows.py 按 __file__/workflows_builtin 定位，
+    # 冻结后 __file__ 在 _internal/engine 下，datas 目标必须与之对齐。
+    (str(ROOT / "engine" / "workflows_builtin"), "engine/workflows_builtin"),
 ]
 
 a = Analysis(  # noqa: F821

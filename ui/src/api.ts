@@ -6,6 +6,7 @@ import type {
   SelfCheckResult, Session, SetConfigResponse, SkillInfo, Task, TaskMemory, UIPreferences, UsageInfo,
   ExpertInfo,
   RunEventRow, RunSummary,
+  InteractionRequest, UserProfileResponse, WorkflowTemplate,
 } from './types'
 
 // API 基址：
@@ -36,7 +37,14 @@ async function requestInit(init?: RequestInit): Promise<RequestInit> {
 }
 
 async function j<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(BASE + path, await requestInit(init))
+  let r: Response
+  try {
+    r = await fetch(BASE + path, await requestInit(init))
+  } catch {
+    // fetch 网络层失败（Failed to fetch / NetworkError）多半是引擎没在运行，
+    // 抛人话错误，避免界面出现天书报错
+    throw new Error('无法连接引擎（可能未启动或正在重启），请稍候重试或重启 SparrowWork')
+  }
   if (!r.ok) throw new Error(`${path} ${r.status} ${await r.text()}`)
   return r.json()
 }
@@ -230,7 +238,7 @@ export const api = {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title, task_id: taskId }),
   }),
   deleteSession: (id: string) => j(`/api/sessions/${id}`, { method: 'DELETE' }),
-  messages: (sid: string) => j<Array<{ role: string; content: string }>>(`/api/sessions/${sid}/messages`),
+  messages: (sid: string) => j<Array<{ role: string; content: string; created_at?: string }>>(`/api/sessions/${sid}/messages`),
   documents: (taskId = '') =>
     j<Array<Record<string, unknown>>>('/api/documents' + (taskId ? `?task_id=${encodeURIComponent(taskId)}` : '')),
   budget: () => j<BudgetResponse>('/api/context/budget'),
@@ -274,6 +282,37 @@ export const api = {
     j<{ ok: boolean; cancelled: number }>('/api/permission/cancel', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ request_ids: ids }),
+    }),
+  // R17 交互卡
+  pendingInteractions: () =>
+    j<{ pending: Array<{ request_id: string; detail: InteractionRequest }> }>('/api/interaction/pending'),
+  decideInteraction: (requestId: string, choice: string, freeText?: string | null, cancelled = false) =>
+    j<{ ok: boolean; request_id: string; choice?: string; free_text?: string | null; cancelled?: boolean }>(
+      '/api/interaction/decide', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: requestId, choice, free_text: freeText ?? null, cancelled }),
+      },
+    ),
+  // R19 用户画像
+  userProfile: () => j<UserProfileResponse>('/api/user-profile'),
+  saveUserProfile: (patch: Record<string, unknown>) =>
+    j<UserProfileResponse>('/api/user-profile', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  resetUserProfile: () =>
+    j<UserProfileResponse>('/api/user-profile', { method: 'DELETE' }),
+  // R18 工作流模板
+  workflows: () => j<{ workflows: WorkflowTemplate[] }>('/api/workflows'),
+  toggleWorkflow: (id: string, enabled: boolean) =>
+    j<{ workflows: WorkflowTemplate[] }>(`/api/workflows/${encodeURIComponent(id)}/enabled`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    }),
+  importWorkflow: (text: string, nameHint = '') =>
+    j<{ workflow: WorkflowTemplate; workflows: WorkflowTemplate[] }>('/api/workflows/import', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, name_hint: nameHint }),
     }),
   runEvents: (runId: string, afterId = 0, limit = 200) =>
     j<{ ok: boolean; run_id: string; events: Array<Record<string, unknown>> }>(
