@@ -304,10 +304,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         from .plan import _filter_tools, _normalize_plan, PlanningFailedError
         # 非法工具被丢弃
         self.assertEqual(_filter_tools(["read", "evil_tool", "bash"]), ["read", "bash"])
-        # 空列表降级为只读工具集
-        self.assertEqual(_filter_tools([]), list(("list_dir", "read", "grep", "system_info")))
+        # 空列表降级为只读工具集（含 browser 只读工具）
+        from .plan import READONLY_TOOLS
+        self.assertEqual(_filter_tools([]), list(READONLY_TOOLS))
         # None / 非列表都降级为只读
-        self.assertEqual(_filter_tools(None), list(("list_dir", "read", "grep", "system_info")))
+        self.assertEqual(_filter_tools(None), list(READONLY_TOOLS))
         # 严格模式：步骤 < 2 抛 PlanningFailedError
         with self.assertRaises(PlanningFailedError):
             _normalize_plan("目标", {"steps": [{"action": "a"}]}, "", strict=True)

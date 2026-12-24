@@ -52,7 +52,7 @@ GENERATE_SYSTEM = (
     "只输出一个 JSON 对象，不要输出解释文字，不要包裹 Markdown 代码块以外的内容。"
     "JSON 结构："
     '{"goal":"...","steps":[{"id":1,"title":"简短标题","action":"具体要做什么（一句话指令，写明对象文件/函数/产出）",'
-    '"tools":["read|glob|grep|list_dir|bash|write|edit|doc_search|ask_user"],"risk":"low|medium|high"}],'
+    '"tools":["read|glob|grep|list_dir|bash|write|edit|doc_search|ask_user|browser_start|browser_navigate|browser_snapshot|browser_click|browser_fill|browser_stop"],"risk":"low|medium|high"}],'
     '"risks":["风险点"],"files":["可能涉及的文件或目录"]}'
     "要求：步骤 2~6 步；action 是可直接交给执行 Agent 的指令；"
     "只读探索类步骤只用低风险工具；写操作单独成步并标 high；"
@@ -65,8 +65,14 @@ GENERATE_SYSTEM = (
 ALLOWED_TOOLS: frozenset[str] = frozenset({
     "system_info", "list_dir", "read", "glob", "grep",
     "bash", "write", "edit", "doc_search", "ask_user",
+    "browser_start", "browser_navigate", "browser_snapshot", "browser_state",
+    "browser_click", "browser_fill", "browser_press", "browser_wait_for",
+    "browser_screenshot", "browser_evaluate", "browser_stop",
 })
-READONLY_TOOLS: tuple[str, ...] = ("list_dir", "read", "grep", "system_info")
+READONLY_TOOLS: tuple[str, ...] = (
+    "list_dir", "read", "grep", "system_info",
+    "browser_start", "browser_navigate", "browser_snapshot", "browser_state", "browser_screenshot",
+)
 VALID_RISKS: frozenset[str] = frozenset({"low", "medium", "high"})
 
 

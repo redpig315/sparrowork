@@ -1507,6 +1507,15 @@ def tool_ask_user(question: str, options: list | None = None,
                       ok=False, code="interaction_unavailable")
 
 
+# ---- Browser Agent：启动时注册 11 个 browser_* 工具 ----
+try:
+    from ..browser.tools import register_browser_tools
+    register_browser_tools()
+except Exception:
+    # playwright 未安装/不可用时静默降级：模型自然不会看到 browser 工具
+    pass
+
+
 def get_tool_schemas(names: list[str] | None = None) -> list[dict]:
     """生成 OpenAI tools schema。"""
     result = []

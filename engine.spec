@@ -49,6 +49,8 @@ hiddenimports = [
     "openpyxl",
     # 可选依赖，装不上时业务代码会自动降级
     "tiktoken",
+    # Browser Agent（R20）：playwright 驱动系统 Edge/Chrome
+    "playwright",
 ] + collect_submodules("engine")
 
 # datas：随包带上技能定义与已构建前端静态资源（离线可用）。
@@ -60,6 +62,14 @@ datas = [
     # 冻结后 __file__ 在 _internal/engine 下，datas 目标必须与之对齐。
     (str(ROOT / "engine" / "workflows_builtin"), "engine/workflows_builtin"),
 ]
+
+# playwright 的 node 驱动目录必须随包分发（约 50MB），否则冻结后启动浏览器直接崩；
+# 运行时 playwright 按 Path(__file__).parent.parent/"driver" 定位，
+# datas 目标 "playwright/driver" 与 _internal/playwright/ 布局对齐。
+import playwright as _pw  # noqa: E402
+_pw_driver = Path(_pw.__file__).resolve().parent / "driver"
+if _pw_driver.exists():
+    datas.append((str(_pw_driver), "playwright/driver"))
 
 a = Analysis(  # noqa: F821
     [str(ROOT / "engine_entry.py")],

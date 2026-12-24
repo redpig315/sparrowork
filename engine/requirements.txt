@@ -13,3 +13,6 @@ openpyxl>=3.1,<4
 
 # 可选：精确 token 计数，装不上时用启发式估算自动降级
 tiktoken>=0.6,<1
+
+# Browser Agent（R20）：不下载内置 Chromium，运行时驱动系统 Edge/Chrome
+playwright>=1.40,<2

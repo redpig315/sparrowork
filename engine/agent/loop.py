@@ -539,6 +539,13 @@ class AgentLoop:
                                 await_cancellable(candidate, ctx), timeout=ctx.tool_timeout,
                             )
                         out_obj = candidate
+                    elif name.startswith("browser_"):
+                        # Browser Agent：playwright 全程 async，走同一权限闸门之后在此执行
+                        from ..browser.tools import run_browser_tool
+                        out_obj = await asyncio.wait_for(
+                            await_cancellable(run_browser_tool(name, args, ctx), ctx),
+                            timeout=ctx.tool_timeout,
+                        )
                     else:
                         out_obj = await asyncio.wait_for(
                             await_cancellable(

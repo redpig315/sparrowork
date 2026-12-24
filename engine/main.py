@@ -368,6 +368,16 @@ async def startup():
         pass
 
 
+@app.on_event("shutdown")
+async def shutdown():
+    """引擎退出时回收浏览器会话，避免残留孤儿浏览器进程。"""
+    try:
+        from .browser.session import manager as bm
+        await bm.stop_all()
+    except Exception:
+        pass
+
+
 # ---------- 配置与模型 ----------
 def _public_config(cfg: dict) -> dict:
     """配置只读视图：所有模型 Key 均脱敏，真实值只留在服务端。"""
@@ -977,6 +987,36 @@ async def api_permission_always_clear():
     """清空「始终允许」名单，恢复逐条确认。"""
     perm_mod.broker.clear_always()
     return {"ok": True, "always": []}
+
+
+# ---------- Browser Agent ----------
+@app.get("/api/browser/sessions")
+async def api_browser_sessions():
+    """列出当前活动的浏览器会话。"""
+    from .browser.session import manager as bm
+    return {"active": bm.active_keys(), "available": bm.is_available()}
+
+
+@app.post("/api/browser/stop")
+async def api_browser_stop(body: dict):
+    """手动关闭某个会话（task_id 或 session_id 定位）。"""
+    from .browser.session import manager as bm, resolve_key
+    key = resolve_key(str(body.get("task_id") or ""), str(body.get("session_id") or ""))
+    ok = await bm.stop(key)
+    return {"ok": ok}
+
+
+@app.post("/api/browser/screenshot")
+async def api_browser_screenshot(body: dict):
+    """前端看实时画面用：返回 base64 PNG。"""
+    from .browser.session import manager as bm, resolve_key
+    import base64
+    key = resolve_key(str(body.get("task_id") or ""), str(body.get("session_id") or ""))
+    sess = bm.get(key)
+    if sess is None:
+        raise HTTPException(404, "浏览器未启动")
+    buf = await sess.page.screenshot(type="png")
+    return {"image": "data:image/png;base64," + base64.b64encode(buf).decode()}
 
 
 # ---------- 技能 ----------
