@@ -13,6 +13,7 @@
 ### Agent 核心
 - **真流式输出**：SSE 逐 token 推送，含思维链（reasoning）、工具调用、执行轨迹全程可视化
 - **多步工具调用**：read / write / edit / list / grep / glob / run_command / 原生文件操作等，步数不设上限
+- **浏览器子代理（Playwright）**：给 agent 一套 `browser_*` 工具（打开页面 / 可交互元素快照 / 按 ref 点击填写 / 按键 / 截图 / JS 执行），可模拟登录内网系统、填表、抓取数据——小模型不读 HTML 源码，只读压缩成文本的页面快照；驱动系统自带 Edge / Chrome（**内网离线零下载**），导航与页面操作走权限审批，会话结束自动回收并保存登录态
 - **权限三预设**：只读 / 工作区可写 / 完全访问，另有 per-tool 权限矩阵 + 危险命令弹窗确认（支持"始终允许同类"）
 - **PowerShell 命令翻译**：小模型输出的 Unix 命令自动翻译为 Windows PowerShell 等价命令（sed 正则、&& 链等），原生 rm/cp/mv 走 shutil 通道绕过 shell 差异
 - **上下文精算**：上下文预算自动拆解（模型画像 + 校准器），自动压缩历史（/compact），LLM 复核任务完成度并给出差距报告
@@ -31,9 +32,14 @@
 
 ### 桌面体验
 - Tauri 2 独立打包（PyInstaller onedir 引擎 + WebView 前端），无 CMD 弹窗（CREATE_NO_WINDOW）
+- **样式设置中心**：三套主题（暖米白纸张感 / 浅色 / 深色）+ 四种强调色 + 三档内容密度，界面字号 / 侧栏与产物面板宽度可调，改动实时预览、保存进本地配置
 - 右侧可拖拽面板：文件 / 预览 / 改动 diff / 终端四标签
 - 斜杠命令面板、@ 上下文引用、任务规划进度联动、遥测条（轮次 / 上下文占用）
 - 执行轨迹三层展开 + call_id 反查定位
+
+<p align="center">
+  <img src="docs/ui-style-settings.png" alt="样式设置中心" width="560" />
+</p>
 
 ## 架构
 
@@ -44,6 +50,7 @@
 ├─────────────────────────────┤
 │  FastAPI 引擎 (Python)       │  engine/
 │    ├─ agent/  工具循环        │
+│    ├─ browser/ 浏览器子代理   │
 │    ├─ context/ 上下文精算     │
 │    ├─ docs/  文档解析检索     │
 │    ├─ models/ 模型适配器      │
@@ -101,10 +108,11 @@ scripts/build_desktop_gnu.ps1
 ```
 ├── engine/               # Python 引擎（FastAPI + Agent 工具循环）
 │   ├── agent/            #   工具循环 loop.py、工具集 tools.py
+│   ├── browser/          #   浏览器子代理（Playwright 会话管理 + browser_* 工具，驱动系统 Edge/Chrome）
 │   ├── context/          #   上下文预算精算与历史压缩
 │   ├── docs/             #   文档解析（PDF/Word/PPT/Excel）与检索
 │   ├── models/           #   模型适配器（llamacpp/ollama/openai_compatible）
-│   ├── main.py           #   API 入口（SSE 流式 / 会话 / 技能 / 专家 / MCP / 工作流 / 画像）
+│   ├── main.py           #   API 入口（SSE 流式 / 会话 / 技能 / 专家 / MCP / 工作流 / 画像 / 浏览器）
 │   ├── skills.py         #   技能发现/CRUD/导入(zip/文件夹)/渐进加载
 │   ├── workflows.py      #   R18 工作流模板（发现/导入/关键词命中/启停），内置模板在 workflows_builtin/
 │   ├── user_persona.py   #   R19 用户画像（后台提炼/合并规则/手工锁定/注入 prompt）
@@ -124,12 +132,14 @@ scripts/build_desktop_gnu.ps1
 - [桌面化说明](docs/桌面化说明.md) — Tauri 桌面壳架构与打包细节
 - [需求规划](docs/需求规划.md) — 版本演进路线（P0–P3 / A–B 档）
 - [升级设计：工作流插件与用户画像](docs/升级设计-工作流插件与用户画像.md) — R17 交互卡 / R18 工作流模板 / R19 用户画像设计定稿
+- [升级设计：浏览器子代理](docs/升级设计-浏览器子代理.md) — R20 Playwright 浏览器能力设计（快照协议 / 凭据安全 / 离线打包）
 - [Agent 可执行的命令](docs/agent可以执行的命令.md) — 工具命令参考
 
 ## 安全说明
 
 - 所有模型请求与工具执行默认限定在工作区内，越界操作需显式开启「完全访问」
 - 危险命令（删除 / 格式化 / 注册表等）默认弹窗确认，可按类放行
+- 浏览器子代理使用独立临时 profile（不复用你真实浏览器的登录态与 Cookie），页面操作走权限审批，引擎退出自动关闭浏览器
 - 本地模型模式下数据不出网；接入云端模型时请自行评估合规要求
 
 ## 开源协议
